@@ -1,0 +1,4 @@
+{
+  "lists": { "blocklist": { "channel_ids": 6 }, "warnlist": { "channel_ids": 4 } },
+  "source_commit": "0123456789abcdef0123456789abcdef01234567"
+}

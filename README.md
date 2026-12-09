@@ -87,5 +87,13 @@ branch `list`, force-pushed, so the repository's history does not grow by 0.6 MB
   about twice a day, and the workflow enables itself again at each run; if it ever stops anyway, enable it on the
   Actions tab. TVs keep the last list they have meanwhile.
 
-`build.mjs` and its tests (`tests/aislist-pack.test.mjs`, and the TV's own reading of the file) are kept with Bolli
-YouTube's source, in `cloud/aislist/`; this repository holds the copy that runs.
+## Test
+
+`node --test` runs `tests/build.test.mjs` with the small lists in `tests/fixtures/`. No request leaves the machine.
+
+## Changing the format
+
+Bolli YouTube reads the file in `src/youtube/api/aislist.ts` and refuses a format it does not know. Its tests keep a
+file this job wrote from `tests/fixtures/` (`node build.mjs --from tests/fixtures --out <dir> --min-block 1 --built
+1796700000`, 92 bytes) and check it reads it. A change to the file's layout needs a new format number, and TVs keep
+their last list until an app that reads the new format is out.
