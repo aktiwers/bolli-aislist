@@ -48,7 +48,8 @@ export async function look(env, get = fetch) {
 }
 
 export default {
+    // (a look that failed fails the run: Cloudflare counts it among the Worker's errors, its log says why)
     async scheduled(event, env, ctx) {
-        ctx.waitUntil(look(env).then((what) => console.log(what), (e) => console.error(String(e))));
+        console.log(await look(env));
     }
 };
