@@ -1,0 +1,13 @@
+# bolli-aislist's hourly start (worker.js): deployed with `npx wrangler deploy` in this folder; its secret GITHUB_TOKEN
+# set once in the dashboard (Workers & Pages → bolli-aislist-trigger → Settings → Variables and Secrets) or with
+# `npx wrangler secret put GITHUB_TOKEN`
+name = "bolli-aislist-trigger"
+main = "worker.js"
+compatibility_date = "2025-06-01"
+workers_dev = false
+
+[observability]
+enabled = true
+
+[triggers]
+crons = ["41 * * * *"]
