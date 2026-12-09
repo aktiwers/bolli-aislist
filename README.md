@@ -4,8 +4,7 @@ Bolli YouTube hides or marks videos of channels on [AiSList](https://github.com/
 of channels that publish AI-made content. [theSiegs/aislist-channel-ids](https://github.com/theSiegs/aislist-channel-ids)
 turns AiSList's handles into channel ids and names every 6 hours (a new list about twice a day). An old TV should not
 parse its 3 MB of text, so this job packs both lists into one small binary file (~0.6 MB) that the TV downloads and
-searches in place (binary search over sorted 32-bit hashes). It runs every hour and publishes only when the
-source changed.
+searches in place (binary search over sorted 32-bit hashes). A new one is published within an hour of each change.
 
 Bolli YouTube (Settings › Add-ons › AiSList) asks for the small `aislist.json` at most once an hour while one of its
 list settings is on, and downloads `aislist.bin` only when that names a newer list:
@@ -77,22 +76,24 @@ the credit and the licence.
 
 ## How it is published
 
-`.github/workflows/aislist.yml` runs every hour (minute 41, and by hand). It runs the build against the
-published `aislist.json` and, when something was written, pushes the three files as the single commit of an orphan
-branch `list`, force-pushed, so the repository's history does not grow by 0.6 MB a run.
+A Cloudflare Worker, `trigger/` (`bolli-aislist-trigger`, deployed with `npx wrangler deploy` in that folder), runs
+every hour at minute 41. It asks for theSiegs' `stats.json` and the published `aislist.json` and, only where the
+source commit differs, starts `.github/workflows/aislist.yml` (`workflow_dispatch`, the run named `aislist <commit>`).
+The workflow runs the build against the published `aislist.json` and, when something was written, pushes the three
+files as the single commit of an orphan branch `list`, force-pushed, so the repository's history does not grow by
+0.6 MB a run. It can also be started by hand (Actions → aislist → Run workflow).
 
-- GitHub's own schedule did not start the job (2026-12-09: not once in its first seven hours). A Cloudflare Worker,
-  `trigger/` (`bolli-aislist-trigger`, every hour at minute 41), asks for theSiegs' `stats.json` and the published
-  `aislist.json` and starts the job (`workflow_dispatch`) only where the source commit differs. Its secret
-  `GITHUB_TOKEN` is a fine-grained token for this repository alone with the permission Actions: Read and write, and
-  no expiry date (GitHub deletes a token unused for a year; this one is used about twice a day). If it is ever
-  deleted, the job is no longer started and TVs keep the last list: make a new one and set it again, type Secret. The schedule
-  above stays as a second way (a run with nothing new writes nothing).
+- The Worker does not start a run while one for the same commit is under way, nor after 3 runs for it failed: the job
+  is then left alone (no failure mailed every hour) until theSiegs publish another commit. TVs keep their last list.
+- Its secret `GITHUB_TOKEN` is a fine-grained token for this repository alone with the permission Actions: Read and
+  write, and no expiry date (GitHub deletes a token unused for a year; this one is used about twice a day). If it is
+  ever deleted, the job is no longer started and TVs keep the last list: make a new one and set it again, type Secret.
+  `wrangler deploy` keeps it; never put it in `wrangler.toml`.
+- The workflow has no schedule: GitHub's never started it (2026-12-09: not once in seven hours), and in a public
+  repository GitHub switches a workflow with a schedule off after 60 days without activity, which would stop the
+  Worker's starts too.
 - raw.githubusercontent.com caches a file for about 5 minutes: a new list reaches the TVs up to 5 minutes after the
   push.
-- GitHub turns scheduled workflows off in a public repository after 60 days without activity. The list's pushes come
-  about twice a day, and the workflow enables itself again at each run; if it ever stops anyway, enable it on the
-  Actions tab. TVs keep the last list they have meanwhile.
 
 ## Test
 

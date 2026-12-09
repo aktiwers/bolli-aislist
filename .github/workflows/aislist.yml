@@ -1,17 +1,21 @@
-# AiSList for Bolli YouTube: every hour, packs theSiegs/aislist-channel-ids' lists (updated about twice a day)
-# into aislist.bin with build.mjs and publishes it as the single commit of the orphan branch `list` (force-pushed, so
-# the repository's history does not grow by a file a run). When the published aislist.json already names the lists'
-# source commit, build.mjs writes nothing and nothing is pushed.
+# AiSList for Bolli YouTube: packs theSiegs/aislist-channel-ids' lists (updated about twice a day) into aislist.bin
+# with build.mjs and publishes it as the single commit of the orphan branch `list` (force-pushed, so the repository's
+# history does not grow by a file a run). When the published aislist.json already names the lists' source commit,
+# build.mjs writes nothing and nothing is pushed. Started by trigger/ (a Cloudflare timer, hourly, only where the
+# source changed; its run named by that commit) or by hand. No schedule: GitHub's never ran it, and a workflow with
+# one is switched off after 60 days without activity in a public repository, which would stop the trigger's starts.
 name: aislist
+run-name: aislist ${{ inputs.source || 'by hand' }}
 
 on:
-  schedule:
-    - cron: '41 * * * *'
   workflow_dispatch:
+    inputs:
+      source:
+        description: "theSiegs' source commit the start is for (the trigger gives it)"
+        required: false
 
 permissions:
   contents: write
-  actions: write
 
 concurrency:
   group: aislist
@@ -52,10 +56,3 @@ jobs:
           git add aislist.bin aislist.json LICENSE-DATA.md
           git commit -q -m "AiSList $(node -p "require('./aislist.json').source")"
           git push -q --force "https://x-access-token:${TOKEN}@github.com/${REPO}" HEAD:list
-
-      # GitHub turns a public repository's scheduled workflows off after 60 days without activity. The list's own
-      # pushes come about twice a day; the schedule is also enabled again at each run, in case those do not count
-      - name: Keep the schedule on
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/aislist.yml/enable"

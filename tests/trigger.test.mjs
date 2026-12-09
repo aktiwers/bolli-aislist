@@ -1,15 +1,16 @@
 // trigger/worker.js: the job started only where theSiegs' source commit differs from the published list's, or where
-// none is published; nothing started where a request failed; the start's request as GitHub's API wants it.
+// none is published, and its run named by it; not while one for that commit runs, nor after three for it failed;
+// nothing started where a request failed; the start's request as GitHub's API wants it.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { look } from '../trigger/worker.js';
 
-/** A fetch answering from replies by address; each request noted */
+/** A fetch answering from replies by the address's last part (without its query); each request noted */
 function fake(replies) {
     const asked = [];
     const get = async (url, init = {}) => {
         asked.push({ url, init });
-        const r = replies[url.replace(/^.*\//, '')];
+        const r = replies[url.replace(/\?.*$/, '').replace(/^.*\//, '')] || { status: 404 };
         if (r instanceof Error) {
             throw r;
         }
@@ -20,38 +21,56 @@ function fake(replies) {
 const env = { GITHUB_TOKEN: 'token' };
 const stats = (commit) => ({ status: 200, body: { source_commit: commit } });
 const published = (commit) => ({ status: 200, body: { source: commit } });
+const runs = (...list) => ({ status: 200, body: { workflow_runs: list.map(([commit, status, conclusion]) => ({ display_title: 'aislist ' + commit, status, conclusion })) } });
+const started = (f) => f.asked.filter((a) => /dispatches$/.test(a.url));
 
-test('the same source: nothing started', async () => {
+test('the same source: nothing more asked, nothing started', async () => {
     const f = fake({ 'stats.json': stats('abc'), 'aislist.json': published('abc') });
     assert.equal(await look(env, f.get), 'unchanged');
     assert.equal(f.asked.length, 2);
 });
 
-test('a newer source: the job started, as GitHub\'s API wants', async () => {
-    const f = fake({ 'stats.json': stats('def'), 'aislist.json': published('abc'), dispatches: { status: 204 } });
+test('a newer source: the job started for it, as GitHub\'s API wants', async () => {
+    const f = fake({ 'stats.json': stats('def'), 'aislist.json': published('abc'), runs: runs(['abc', 'completed', 'success']), dispatches: { status: 204 } });
     assert.equal(await look(env, f.get), 'started');
-    const start = f.asked[2];
+    const [start] = started(f);
     assert.equal(start.url, 'https://api.github.com/repos/aktiwers/bolli-aislist/actions/workflows/aislist.yml/dispatches');
     assert.equal(start.init.method, 'POST');
     assert.equal(start.init.headers.Authorization, 'Bearer token');
     assert.ok(start.init.headers['User-Agent']);
-    assert.deepEqual(JSON.parse(start.init.body), { ref: 'main' });
-});
-
-test('FORCE (trying the token): the job started though the source is the same', async () => {
-    const f = fake({ 'stats.json': stats('abc'), 'aislist.json': published('abc'), dispatches: { status: 204 } });
-    assert.equal(await look({ ...env, FORCE: '1' }, f.get), 'started');
+    assert.deepEqual(JSON.parse(start.init.body), { ref: 'main', inputs: { source: 'def' } });
+    assert.equal(f.asked.find((a) => /\/runs\?/.test(a.url)).init.headers.Authorization, 'Bearer token', 'the runs asked with the token');
 });
 
 test('nothing published yet: the job started', async () => {
-    const f = fake({ 'stats.json': stats('def'), 'aislist.json': { status: 404 }, dispatches: { status: 204 } });
+    const f = fake({ 'stats.json': stats('def'), 'aislist.json': { status: 404 }, runs: runs(), dispatches: { status: 204 } });
     assert.equal(await look(env, f.get), 'started');
 });
 
-test('the source not readable, or the start refused: an error, nothing more asked', async () => {
+test('a run for that commit under way: none more; three failed for it: left alone until another commit; two failed: once more', async () => {
+    const base = { 'stats.json': stats('def'), 'aislist.json': published('abc'), dispatches: { status: 204 } };
+    const running = fake({ ...base, runs: runs(['def', 'in_progress', null]) });
+    assert.equal(await look(env, running.get), 'under way');
+    assert.equal(started(running).length, 0);
+    const failed = fake({ ...base, runs: runs(['def', 'completed', 'failure'], ['def', 'completed', 'failure'], ['def', 'completed', 'failure']) });
+    assert.equal(await look(env, failed.get), 'given up');
+    assert.equal(started(failed).length, 0);
+    const twice = fake({ ...base, runs: runs(['def', 'completed', 'failure'], ['def', 'completed', 'failure'], ['abc', 'completed', 'failure']) });
+    assert.equal(await look(env, twice.get), 'started');
+});
+
+test('FORCE (trying the token): the job started though the source is the same', async () => {
+    const f = fake({ 'stats.json': stats('abc'), 'aislist.json': published('abc'), runs: runs(), dispatches: { status: 204 } });
+    assert.equal(await look({ ...env, FORCE: '1' }, f.get), 'started');
+});
+
+test('the source not readable, the runs not readable, or the start refused: an error, nothing started', async () => {
     const down = fake({ 'stats.json': new Error('network'), 'aislist.json': published('abc') });
     await assert.rejects(look(env, down.get), /network/);
-    assert.equal(down.asked.filter((a) => /dispatches/.test(a.url)).length, 0);
-    const refused = fake({ 'stats.json': stats('def'), 'aislist.json': published('abc'), dispatches: { status: 401, body: { message: 'Bad credentials' } } });
+    assert.equal(started(down).length, 0);
+    const noRuns = fake({ 'stats.json': stats('def'), 'aislist.json': published('abc'), runs: { status: 401 } });
+    await assert.rejects(look(env, noRuns.get), /HTTP 401/);
+    assert.equal(started(noRuns).length, 0);
+    const refused = fake({ 'stats.json': stats('def'), 'aislist.json': published('abc'), runs: runs(), dispatches: { status: 401, body: { message: 'Bad credentials' } } });
     await assert.rejects(look(env, refused.get), /HTTP 401/);
 });
