@@ -1,4 +1,4 @@
-# AiSList for Bolli YouTube: every 30 minutes, packs theSiegs/aislist-channel-ids' lists (updated about twice a day)
+# AiSList for Bolli YouTube: every hour, packs theSiegs/aislist-channel-ids' lists (updated about twice a day)
 # into aislist.bin with build.mjs and publishes it as the single commit of the orphan branch `list` (force-pushed, so
 # the repository's history does not grow by a file a run). When the published aislist.json already names the lists'
 # source commit, build.mjs writes nothing and nothing is pushed.
@@ -6,7 +6,7 @@ name: aislist
 
 on:
   schedule:
-    - cron: '7,37 * * * *'
+    - cron: '41 * * * *'
   workflow_dispatch:
 
 permissions:

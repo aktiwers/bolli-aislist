@@ -4,7 +4,7 @@ Bolli YouTube hides or marks videos of channels on [AiSList](https://github.com/
 of channels that publish AI-made content. [theSiegs/aislist-channel-ids](https://github.com/theSiegs/aislist-channel-ids)
 turns AiSList's handles into channel ids and names every 6 hours (a new list about twice a day). An old TV should not
 parse its 3 MB of text, so this job packs both lists into one small binary file (~0.6 MB) that the TV downloads and
-searches in place (binary search over sorted 32-bit hashes). It runs every 30 minutes and publishes only when the
+searches in place (binary search over sorted 32-bit hashes). It runs every hour and publishes only when the
 source changed.
 
 Bolli YouTube (Settings › Add-ons › AiSList) asks for the small `aislist.json` at most once an hour while one of its
@@ -77,7 +77,7 @@ the credit and the licence.
 
 ## How it is published
 
-`.github/workflows/aislist.yml` runs every 30 minutes (minutes 7 and 37, and by hand). It runs the build against the
+`.github/workflows/aislist.yml` runs every hour (minute 41, and by hand). It runs the build against the
 published `aislist.json` and, when something was written, pushes the three files as the single commit of an orphan
 branch `list`, force-pushed, so the repository's history does not grow by 0.6 MB a run.
 
