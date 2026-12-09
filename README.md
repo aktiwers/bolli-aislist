@@ -84,8 +84,9 @@ branch `list`, force-pushed, so the repository's history does not grow by 0.6 MB
 - GitHub's own schedule did not start the job (2026-12-09: not once in its first seven hours). A Cloudflare Worker,
   `trigger/` (`bolli-aislist-trigger`, every hour at minute 41), asks for theSiegs' `stats.json` and the published
   `aislist.json` and starts the job (`workflow_dispatch`) only where the source commit differs. Its secret
-  `GITHUB_TOKEN` is a fine-grained token for this repository alone with the permission Actions: Read and write; when
-  it expires, the job is no longer started and TVs keep the last list: make a new one and set it again. The schedule
+  `GITHUB_TOKEN` is a fine-grained token for this repository alone with the permission Actions: Read and write, and
+  no expiry date (GitHub deletes a token unused for a year; this one is used about twice a day). If it is ever
+  deleted, the job is no longer started and TVs keep the last list: make a new one and set it again, type Secret. The schedule
   above stays as a second way (a run with nothing new writes nothing).
 - raw.githubusercontent.com caches a file for about 5 minutes: a new list reaches the TVs up to 5 minutes after the
   push.
