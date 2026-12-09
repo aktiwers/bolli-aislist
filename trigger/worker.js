@@ -1,12 +1,17 @@
 // The hourly start of bolli-aislist's job, from a Cloudflare timer: GitHub's own schedule did not run it (2026-12-09:
 // not once in its first seven hours; theSiegs' job, on the same scheduler, came hours late or not at all). Each hour it
 // asks for theSiegs' stats.json and the published aislist.json (two small files) and starts the job (workflow_dispatch)
-// only where the source commit differs: about twice a day. GITHUB_TOKEN is a fine-grained token for this repository
-// alone, its permission Actions: read and write (a secret of this Worker, never in the code). No web address: nothing
-// starts it from outside.
+// only where the source commit differs: about twice a day. Not where a run for that commit is under way, nor after
+// MAX_FAILED runs for it failed (the job is then left alone until theSiegs publish another: no start every hour without
+// end, each failure mailed). GITHUB_TOKEN is a fine-grained token for this repository alone, its permission Actions:
+// read and write, no expiry date (a secret of this Worker, never in the code). No web address: nothing starts it from
+// outside.
 const SOURCE = 'https://raw.githubusercontent.com/theSiegs/aislist-channel-ids/main/lists/stats.json';
 const PUBLISHED = 'https://raw.githubusercontent.com/aktiwers/bolli-aislist/list/aislist.json';
-const DISPATCH = 'https://api.github.com/repos/aktiwers/bolli-aislist/actions/workflows/aislist.yml/dispatches';
+const WORKFLOW = 'https://api.github.com/repos/aktiwers/bolli-aislist/actions/workflows/aislist.yml';
+const DISPATCH = WORKFLOW + '/dispatches';
+const RUNS = WORKFLOW + '/runs?event=workflow_dispatch&per_page=20';
+const MAX_FAILED = 3;
 
 async function json(get, url) {
     const res = await get(url);
@@ -16,8 +21,21 @@ async function json(get, url) {
     return res.json();
 }
 
-/** One look: 'unchanged', or 'started' with the job started; throws where a request failed (the next hour looks
- * again). get is fetch (tests give their own) */
+function github(env, init = {}) {
+    return {
+        ...init,
+        headers: {
+            Authorization: 'Bearer ' + env.GITHUB_TOKEN,
+            Accept: 'application/vnd.github+json',
+            'X-GitHub-Api-Version': '2022-11-28',
+            'User-Agent': 'bolli-aislist-trigger'
+        }
+    };
+}
+
+/** One look: 'unchanged'; 'under way' or 'given up' (a run for that commit running, or MAX_FAILED failed); or
+ * 'started' with the job started for it. Throws where a request failed (the next hour looks again). get is fetch
+ * (tests give their own) */
 export async function look(env, get = fetch) {
     const [source, published] = await Promise.all([
         json(get, SOURCE),
@@ -31,16 +49,17 @@ export async function look(env, get = fetch) {
     if (published && published.source === source.source_commit && !env.FORCE) {
         return 'unchanged';
     }
-    const res = await get(DISPATCH, {
-        method: 'POST',
-        headers: {
-            Authorization: 'Bearer ' + env.GITHUB_TOKEN,
-            Accept: 'application/vnd.github+json',
-            'X-GitHub-Api-Version': '2022-11-28',
-            'User-Agent': 'bolli-aislist-trigger'
-        },
-        body: JSON.stringify({ ref: 'main' })
-    });
+    const commit = source.source_commit;
+    // (the job's runs are named by the commit they were started for: the workflow's run-name)
+    const runs = (await json((url) => get(url, github(env)), RUNS)).workflow_runs
+        .filter((run) => run.display_title === 'aislist ' + commit);
+    if (runs.some((run) => run.status !== 'completed')) {
+        return 'under way';
+    }
+    if (runs.filter((run) => run.conclusion === 'failure').length >= MAX_FAILED) {
+        return 'given up';
+    }
+    const res = await get(DISPATCH, github(env, { method: 'POST', body: JSON.stringify({ ref: 'main', inputs: { source: commit } }) }));
     if (res.status !== 204) {
         throw new Error('starting the job: HTTP ' + res.status + ' ' + (await res.text()).slice(0, 200));
     }
