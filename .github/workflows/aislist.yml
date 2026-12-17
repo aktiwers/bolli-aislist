@@ -32,6 +32,13 @@ jobs:
         with:
           persist-credentials: false
 
+      # (the list published before, read here and not through raw.githubusercontent's cache of a few minutes; the new
+      # one is pushed from it, so the files it has already are not sent again)
+      - uses: actions/checkout@v7
+        with:
+          ref: list
+          path: list
+
       - uses: actions/setup-node@v7
         with:
           node-version: 22
@@ -40,30 +47,27 @@ jobs:
         id: build
         env:
           YT_API_KEY: ${{ secrets.YT_API_KEY }}
-          LIST: https://raw.githubusercontent.com/${{ github.repository }}/list
         run: |
           code=0
-          node build.mjs --out "$RUNNER_TEMP/aislist" --previous "$LIST/aislist.json" --names "$LIST/names.tsv" || code=$?
+          node build.mjs --out "$RUNNER_TEMP/aislist" --previous list/aislist.json --names list/names.tsv || code=$?
           echo "code=$code" >> "$GITHUB_OUTPUT"
           [ "$code" = 0 ] || [ "$code" = 3 ]
 
       - name: Publish to the list branch
-        env:
-          TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REPO: ${{ github.repository }}
         run: |
           out="$RUNNER_TEMP/aislist"
           if [ ! -f "$out/aislist.bin" ]; then
             echo "unchanged: nothing to publish"
             exit 0
           fi
-          cd "$out"
-          git init -q -b list
+          cp "$out/aislist.bin" "$out/aislist.json" "$out/LICENSE-DATA.md" "$out/names.tsv" list/
+          cd list
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git add aislist.bin aislist.json LICENSE-DATA.md names.tsv
+          git checkout -q --orphan next
+          git add -A
           git commit -q -m "AiSList $(node -p "require('./aislist.json').source")"
-          git push -q --force "https://x-access-token:${TOKEN}@github.com/${REPO}" HEAD:list
+          git push -q --force origin next:list
 
       - name: YouTube refused the key
         if: steps.build.outputs.code == '3'

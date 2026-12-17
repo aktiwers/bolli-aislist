@@ -23,40 +23,50 @@ The lists are AiSList's, by the AiSList contributors, under [CC BY-NC 4.0](https
 branch carries the credit in `aislist.json` and `LICENSE-DATA.md`. The code here is GPL-3.0, as Bolli YouTube's.
 
 ```
-node build.mjs --out <dir> [--previous <url of the published aislist.json>] [--names <url or path of names.tsv>]
+node build.mjs --out <dir> [--previous <the published aislist.json>] [--names <the published names.tsv>]
   [--from <dir>] [--min-block <n>] [--built <unix seconds>] [--budget <requests>]
 ```
 
 | Option | |
 | --- | --- |
 | `--out` | the folder that gets `aislist.bin`, `aislist.json`, `LICENSE-DATA.md` and `names.tsv` |
-| `--previous` | the published `aislist.json`: when its `source` is the two lists' version, prints `unchanged` and writes nothing. When it cannot be read (the first run), builds |
-| `--names` | the `names.tsv` the build before published: its names are kept. None there (404, no such file): the first build |
+| `--previous` | the published `aislist.json`, a file: when its `source` is the two lists' version, prints `unchanged` and writes nothing. None there: the first build |
+| `--names` | the published `names.tsv`, a file: its names are kept. None there: the first build |
 | `--from` | reads `aislist_blocklist_channelids.txt` and `aislist_warnlist_channelids.txt` (and theSiegs' `aislist_blocklist_channels.tsv` and `aislist_warnlist_channels.tsv` where they are there) from a folder instead of downloading them (tests, offline runs) |
 | `--min-block` | the fewest blocklist channels accepted, 10,000 by default (the tests set 1) |
 | `--built` | the build time to write, unix seconds (now by default) |
 | `--budget` | the most requests to YouTube's Data API in a run, 2,000 by default (100,000 channels) |
 
-A run asks raw.githubusercontent.com for AiSList's two lists (about 2 MB, gzipped on the way) and, with `--previous`,
-the published `aislist.json`; only when the lists changed, `names.tsv`, theSiegs' names where needed, and YouTube. It
-aborts with exit 1, writing nothing, when a download fails, a list does not look like channel ids (no id, or more than
-1% of lines without a valid one), the blocklist has fewer than `--min-block` channels, a `names.tsv` that is there
-cannot be read, or fewer channels have a name than half of those in the list published before (half of all where it
-does not say): a list that lost its names would no longer mark a tile, so TVs keep the last one. (Should AiSList ever
-drop more than half its channels at once, each version is refused three times, mailed, until the check is eased by
-hand.) A build takes about
-half a second, and a few seconds more where YouTube is asked.
+The workflow hands over the published `aislist.json` and `names.tsv` from a checkout of the `list` branch (in a
+fresh copy of this repository, without that branch, the checkout fails: make the first list by hand and push it there
+as the publish step does). A run asks
+raw.githubusercontent.com for AiSList's two lists (about 2 MB, gzipped on the way); only when they changed, theSiegs'
+names where needed, and YouTube. It aborts with exit 1, writing nothing, when:
+
+- a download fails, a list does not look like channel ids (no id, or more than 1% of lines without a valid one), or a
+  list does not end with a line's end (cut short on its way);
+- the blocklist has fewer channels than `--min-block` or than half of the list published before (one update changes a
+  few thousand at most). Should AiSList ever drop more than half at once, each version is refused three times, mailed,
+  until the check is eased by hand;
+- `names.tsv` holds fewer names than the list published before said it had (`names`): it never shrinks, so a shorter
+  one is lost or broken, and a list built from it would no longer mark those channels' tiles;
+- no channel has a name.
+
+TVs then keep the last list. A build takes about half a second, and a few seconds more where YouTube is asked.
 
 ## The names
 
 Each listed channel's name, from three places in this order:
 
-1. `names.tsv` as the build before published it (the channels still listed).
-2. theSiegs' lists (`id<TAB>name`), only where `YT_API_KEY` is not set or nothing was kept: the first `names.tsv`, and
-   the names while theSiegs still publish (to 2027-01-17).
+1. `names.tsv` as the build before published it: every channel the lists have had, also one they no longer have
+   (AiSList takes some off and puts them back), so a name once kept changes only by YouTube's answer.
+2. theSiegs' lists (`id<TAB>name`), for a channel without one, where `YT_API_KEY` is not set or nothing was kept,
+   until 2027-01-17 (theSiegs' end: never asked after).
 3. YouTube's Data API (`channels.list`, `part=snippet`, 50 channels a request, one unit each of the 10,000 a day a key
-   has), where `YT_API_KEY` is set: for the channels without a name, and once a day for a seventh of all
-   (`hash(id) % 7`, so a channel renamed is found within a week; about 260 units a day). The key goes in a header,
+   has), where `YT_API_KEY` is set: for the channels still without one, then for a seventh of all each day
+   (`hash(id) % 7`, a day without a build caught up at the next, the oldest first: a channel renamed is found within a
+   week; about 260 units a day; the first build with a key asks all, about 1,800). Where `--budget` or the quota stops
+   a build, the days whose seventh was all answered count as asked and the next build goes on from there. The key goes in a header,
    never in an address. A channel YouTube no longer has keeps the name it had; one it never had keeps none (asked
    again in its seventh). The day's quota spent: the rest waits for the next build. The key refused: the list is
    written with the names it had and the run exits 3 (published, then failed: GitHub mails it).
@@ -106,9 +116,10 @@ nor is any warn hash that is a block hash too.
 Names are not unique: on 2026-12-17 1,709 of the blocklist's 84,044 distinct names belonged to more than one channel
 (4,525 channels in all), so a name's match is weaker than an id's. Two distinct names had the same hash: none.
 
-`aislist.json` beside it: `{ format, built, source, block, warn, named, checked, bytes, credit }` (`source` is the
-lists' version; `block` and `warn` count channels, by id; `named` the channels with a name; `checked` the day, in days
-since 1970, of the last build whose seventh was all asked; `bytes` the bin's size). `LICENSE-DATA.md` carries the
+`aislist.json` beside it: `{ format, built, source, block, warn, named, names, checked, bytes, credit }` (`source` is
+the lists' version; `block` and `warn` count channels, by id; `named` the listed channels with a name; `names` the
+channels in `names.tsv`; `checked` the last day, in days since 1970, whose seventh was all asked, every day's before it too; `bytes` the
+bin's size). `LICENSE-DATA.md` carries the
 credit and the licence. Bolli YouTube reads `format`, `built`, `block` and `warn`.
 
 ## How it is published
@@ -117,13 +128,17 @@ A Cloudflare Worker, `trigger/` (`bolli-aislist-trigger`, deployed with `npx wra
 every hour at minute 41. It asks GitHub for the listing of AiSList's folder (the files' hashes) and for the published
 `aislist.json` and, only where the lists' version differs, starts `.github/workflows/aislist.yml`
 (`workflow_dispatch`, the run named `aislist <version>`). The workflow runs the build against the published
-`aislist.json` and `names.tsv` and, when something was written, pushes the four files as the single commit of an
-orphan branch `list`, force-pushed, so the repository's history does not grow by 4 MB a run. It can also be started
+`aislist.json` and `names.tsv` (from a checkout of `list`) and, when something was written, pushes the four files as
+the single commit of an orphan branch `list`, force-pushed from that checkout, so the repository's history does not
+grow by 4 MB a run and a file that has not changed is not sent again. It can also be started
 by hand (Actions → aislist → Run workflow).
 
 - The Worker does not start a run while one for the same version is under way, nor after 3 runs for it failed: the
   job is then left alone (no failure mailed every hour) until AiSList publishes another version. TVs keep their last
-  list.
+  list. Where GitHub's listing lacks AiSList's folder or one of its two files, the version is `missing`: the job is
+  started for it three times, whatever comes of them (it fails on its download and is mailed, or finds the files there
+  after all), then left alone until the listing has them again. The runs are found among the last 20 (about a week):
+  a second such spell within one is not started.
 - Its secret `GITHUB_TOKEN` is a fine-grained token for this repository alone with the permission Actions: Read and
   write, and no expiry date (GitHub deletes a token unused for a year; this one is used every hour). It reads public
   repositories too, so it also asks for AiSList's listing (without it, GitHub's limit for an address is shared by every

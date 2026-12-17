@@ -1,7 +1,8 @@
 // trigger/worker.js: the job started only where AiSList's two lists' version (their files' hashes in GitHub's listing)
 // differs from the published list's, or where none is published, and its run named by it; not while one for that
-// version runs, nor after three for it failed; nothing started where a request failed or the listing lacks a list; the
-// listing and the start asked as GitHub's API wants, with the token.
+// version runs, nor after three for it failed; nothing started where a request failed; a folder or a list gone started
+// as "missing" (its run fails and is mailed, three times); the listing and the start asked as GitHub's API wants, with
+// the token.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { look } from '../trigger/worker.js';
@@ -74,9 +75,6 @@ test('the listing not readable or without a list, the runs not readable, or the 
     const down = fake({ AiSList: new Error('network'), 'aislist.json': published('abc') });
     await assert.rejects(look(env, down.get), /network/);
     assert.equal(started(down).length, 0);
-    const short = fake({ AiSList: { status: 200, body: [{ name: 'aislist_blocklist_channelids.txt', sha: 'a'.repeat(40) }] }, 'aislist.json': published('abc'), runs: runs(), dispatches: { status: 204 } });
-    await assert.rejects(look(env, short.get), /without aislist_warnlist_channelids\.txt/);
-    assert.equal(started(short).length, 0);
     const limited = fake({ AiSList: { status: 403, body: { message: 'rate limit' } }, 'aislist.json': published('abc') });
     await assert.rejects(look(env, limited.get), /HTTP 403/);
     const noRuns = fake({ AiSList: listing('def'), 'aislist.json': published('abc'), runs: { status: 401 } });
@@ -84,4 +82,24 @@ test('the listing not readable or without a list, the runs not readable, or the 
     assert.equal(started(noRuns).length, 0);
     const refused = fake({ AiSList: listing('def'), 'aislist.json': published('abc'), runs: runs(), dispatches: { status: 401, body: { message: 'Bad credentials' } } });
     await assert.rejects(look(env, refused.get), /HTTP 401/);
+});
+
+test('a list or the folder gone: the job started as "missing" (it fails and is mailed), three times, then left alone', async () => {
+    const one = [{ name: 'aislist_blocklist_channelids.txt', sha: 'a'.repeat(40) }];
+    for (const listed of [{ status: 200, body: one }, { status: 404, body: { message: 'Not Found' } }, { status: 200, body: { name: 'AiSList', type: 'file' } }]) {
+        const f = fake({ AiSList: listed, 'aislist.json': published('abc'), runs: runs(), dispatches: { status: 204 } });
+        assert.equal(await look(env, f.get), 'started');
+        assert.deepEqual(JSON.parse(started(f)[0].init.body).inputs, { source: 'missing' });
+    }
+    const failed = { status: 200, body: { workflow_runs: [1, 2, 3].map(() => ({ display_title: 'aislist missing', status: 'completed', conclusion: 'failure' })) } };
+    const gone = fake({ AiSList: { status: 200, body: one }, 'aislist.json': published('abc'), runs: failed, dispatches: { status: 204 } });
+    assert.equal(await look(env, gone.get), 'given up');
+    assert.equal(started(gone).length, 0);
+    // (the listing wrong and the files there: its runs succeed, and still three are all)
+    const done = { status: 200, body: { workflow_runs: [1, 2, 3].map(() => ({ display_title: 'aislist missing', status: 'completed', conclusion: 'success' })) } };
+    const wrong = fake({ AiSList: { status: 404, body: {} }, 'aislist.json': published('abc'), runs: done, dispatches: { status: 204 } });
+    assert.equal(await look(env, wrong.get), 'given up');
+    // (and a version that is there is not given up for runs of it that succeeded)
+    const fine = fake({ AiSList: listing('def'), 'aislist.json': published('abc'), runs: runs(...[1, 2, 3].map(() => ['def', 'completed', 'success'])), dispatches: { status: 204 } });
+    assert.equal(await look(env, fine.get), 'started');
 });

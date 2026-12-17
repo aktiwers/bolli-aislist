@@ -4,7 +4,11 @@
 // lists' version (each file's hash, its first 12 characters: build.mjs sourceOf) differs from the published one's:
 // about three times a day. Not where a run for that version is under way, nor after MAX_FAILED runs for it failed (the
 // job is then left alone until AiSList publishes another: no start every hour without end, each failure mailed).
-// GITHUB_TOKEN is a fine-grained token for this repository alone, its permission Actions: read and write, no expiry
+// Where GitHub's listing lacks AiSList's folder or one of the two files, the version is MISSING: the job is started
+// for it (it fails on its download, mailed, or finds the files there after all), MAX_FAILED times whatever came of
+// them, then left alone until the listing has the files again (no error every hour that nobody sees, and no start
+// every hour where only the listing is wrong). Its runs are found among the last 20 (about a week): a second such
+// spell within one is not started. GITHUB_TOKEN is a fine-grained token for this repository alone, its permission Actions: read and write, no expiry
 // date (a secret of this Worker, never in the code); it also reads public repositories, AiSList's listing among them
 // (asked without it, GitHub's limit is shared by every Worker on Cloudflare's address). No web address: nothing starts
 // it from outside.
@@ -15,6 +19,7 @@ const WORKFLOW = 'https://api.github.com/repos/aktiwers/bolli-aislist/actions/wo
 const DISPATCH = WORKFLOW + '/dispatches';
 const RUNS = WORKFLOW + '/runs?event=workflow_dispatch&per_page=20';
 const MAX_FAILED = 3;
+const MISSING = 'missing';
 
 async function json(get, url) {
     const res = await get(url);
@@ -41,17 +46,18 @@ function github(env, init = {}) {
  * (tests give their own) */
 export async function look(env, get = fetch) {
     const [listing, published] = await Promise.all([
-        json((url) => get(url, github(env)), LISTING),
+        // (the folder gone: no listing, as where the files are gone)
+        json((url) => get(url, github(env)), LISTING).catch((e) => {
+            if (/HTTP 404$/.test(e.message)) {
+                return null;
+            }
+            throw e;
+        }),
         // (none yet, or not readable: the job is started, as its first run was)
         json(get, PUBLISHED).catch(() => null)
     ]);
-    const commit = FILES.map((name) => {
-        const file = Array.isArray(listing) && listing.find((f) => f.name === name);
-        if (!file || !/^[0-9a-f]{40}$/.test(file.sha)) {
-            throw new Error('AiSList\'s listing without ' + name);
-        }
-        return file.sha.slice(0, 12);
-    }).join('.');
+    const files = FILES.map((name) => Array.isArray(listing) && listing.find((f) => f.name === name && /^[0-9a-f]{40}$/.test(f.sha)));
+    const commit = files.every(Boolean) ? files.map((f) => f.sha.slice(0, 12)).join('.') : MISSING;
     // (FORCE, a var set only to try the token: the job started even so)
     if (published && published.source === commit && !env.FORCE) {
         return 'unchanged';
@@ -62,7 +68,7 @@ export async function look(env, get = fetch) {
     if (runs.some((run) => run.status !== 'completed')) {
         return 'under way';
     }
-    if (runs.filter((run) => run.conclusion === 'failure').length >= MAX_FAILED) {
+    if (runs.filter((run) => commit === MISSING || run.conclusion === 'failure').length >= MAX_FAILED) {
         return 'given up';
     }
     const res = await get(DISPATCH, github(env, { method: 'POST', body: JSON.stringify({ ref: 'main', inputs: { source: commit } }) }));

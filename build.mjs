@@ -5,25 +5,29 @@
 // aislist.bin, little-endian: "AISL", u32 format (1), u32 built (unix seconds), u32 nBlockNames, u32 nBlockIds,
 // u32 nWarnNames, u32 nWarnIds, u32 0 (reserved): 32 bytes; then four arrays of u32, each sorted ascending without
 // duplicates: blockNames, blockIds, warnNames, warnIds. A u32 is hash() of a name or of an id (UC + 22). A channel on
-// both lists is the blocklist's only. Beside it aislist.json (format, built, source, counts, size, credit),
-// LICENSE-DATA.md and names.tsv.
+// both lists is the blocklist's only. Beside it aislist.json (format, built, source, block, warn, named, names,
+// checked, bytes, credit), LICENSE-DATA.md and names.tsv.
 //
 // The names: a tile on the TV carries its channel's name and not its id, so the file holds each channel's name beside
 // its id, and AiSList publishes ids alone. They are kept from one build to the next in names.tsv (id<TAB>name; a line
-// without a name: YouTube has no such channel) and asked of the YouTube Data API (channels.list: 50 channels a
-// request, each one unit of its 10,000 a day) for the channels that have none yet and, once a day, for a seventh of
-// all (RECHECK: a channel renamed is found within a week). The key comes in the environment (YT_API_KEY) and is sent
-// in a header, never in an address. Without a key, and for the first names.tsv, the names are
-// theSiegs/aislist-channel-ids' (the same lists with names, which ends on 2027-01-17).
+// without a name: YouTube has no such channel), every channel ever named, also one that has left the lists (AiSList
+// takes some off and puts them back): a name once kept changes only by YouTube's answer. A channel without one gets
+// theSiegs/aislist-channel-ids' (the same lists with names, until 2027-01-17) where there is no key or nothing was
+// kept, and with a key YouTube's Data API is asked (channels.list: 50 channels a request, each one unit of its 10,000
+// a day) for it and for a seventh of all each day (RECHECK; the days without a build are caught up at the next one: a
+// channel renamed is found within a week). The key
+// comes in the environment (YT_API_KEY) and is sent in a header, never in an address.
 //
-// node build.mjs --out <dir> [--previous <url of the published aislist.json>] [--names <url or path of the kept
-//   names.tsv>] [--from <dir>] [--min-block <n>] [--built <unix seconds>] [--budget <requests>]
-// --previous: when its source is the two lists' (sourceOf), prints "unchanged" and writes nothing.
+// node build.mjs --out <dir> [--previous <the published aislist.json>] [--names <the published names.tsv>]
+//   [--from <dir>] [--min-block <n>] [--built <unix seconds>] [--budget <requests>]
+// --previous, --names: files (none there: the first build). When the previous list is of the same lists
+// (sourceOf), prints "unchanged" and writes nothing.
 // --from: reads the two lists (and theSiegs' two, where they are there) from a folder instead of downloading them.
-// Exit 1, writing nothing, on a failed download, a list that is not channel ids, fewer than --min-block (10,000)
-// blocklist channels, a names.tsv that is there and cannot be read, or fewer than half the channels named that the
-// list published before had (the names lost: a list without them would no longer mark a tile). Exit 3 with the list
-// written: YouTube's API refused the key (the list goes out with the names it has; the run is to fail after it).
+// Exit 1, writing nothing: a failed download; a list that is not channel ids or does not end with a line's end (cut
+// short); fewer blocklist channels than --min-block (10,000) or than half the list published before; names.tsv
+// holding fewer names than the list published before said it had (it never shrinks); or no channel with a name.
+// Exit 3 with the list written: YouTube's API refused the key (the list goes out with the names it has; the run is to
+// fail after it, so it is mailed).
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -34,7 +38,10 @@ export const FORMAT = 1;
 const AISLIST = 'https://raw.githubusercontent.com/Override92/AiSList/main/AiSList/';
 const FILES = { block: 'aislist_blocklist_channelids.txt', warn: 'aislist_warnlist_channelids.txt' };
 const SIEGS = 'https://raw.githubusercontent.com/theSiegs/aislist-channel-ids/main/lists/';
-const SIEGS_FILES = { block: 'aislist_blocklist_channels.tsv', warn: 'aislist_warnlist_channels.tsv' };
+/** theSiegs' lists, the warnlist first (a channel on both has the blocklist's name) */
+const SIEGS_FILES = ['aislist_warnlist_channels.tsv', 'aislist_blocklist_channels.tsv'];
+/** theSiegs' lists end on 2027-01-17: never asked after (unix seconds); their names are all kept by then */
+const SIEGS_UNTIL = Date.UTC(2027, 0, 18) / 1000;
 const API = 'https://www.googleapis.com/youtube/v3/channels';
 /** Channels a request to the API (its most) */
 const BATCH = 50;
@@ -43,7 +50,7 @@ const AT_ONCE = 4;
 /** Each channel's name is asked anew every this many days (a seventh of them a day) */
 const RECHECK = 7;
 const CREDIT = 'AiSList (https://github.com/Override92/AiSList) by the AiSList contributors, CC BY-NC 4.0; '
-    + 'each channel\'s name as YouTube gives it; converted to hashes';
+    + 'each channel\'s name as YouTube gives it, the first ones via theSiegs/aislist-channel-ids; converted to hashes';
 const LICENSE_URL = 'https://creativecommons.org/licenses/by-nc/4.0/';
 const ID = /^UC[\w-]{22}$/;
 const HEADER = 32;
@@ -68,25 +75,11 @@ function linesOf(text) {
         .filter((line) => line.trim() && line[0] !== '!' && line[0] !== '#');
 }
 
-/** One of AiSList's lists by channel id: a line an id (what follows a tab is not read). ids: each valid one once, in
- * the list's order; bad: lines whose id is not one. Throws when the text does not look like the list: no id, or more
- * bad lines than 1% (and 10) */
+/** One of AiSList's lists by channel id: a line an id (parseTsv's rules; what follows a tab is not read). ids: each
+ * valid one once, in the list's order; bad: lines whose id is not one */
 export function parseIds(text) {
-    const ids = new Set();
-    const lines = linesOf(text);
-    let bad = 0;
-    for (const line of lines) {
-        const id = line.split('\t')[0].trim();
-        if (ID.test(id)) {
-            ids.add(id);
-        } else {
-            bad++;
-        }
-    }
-    if (!ids.size || bad > Math.max(10, lines.length * 0.01)) {
-        throw new Error(`not a list of channel ids: ${ids.size} ids, ${bad} bad lines of ${lines.length}`);
-    }
-    return { ids: [...ids], bad };
+    const { entries, bad } = parseTsv(text);
+    return { ids: [...new Set(entries.map((e) => e.id))], bad };
 }
 
 /** A list of names (names.tsv, theSiegs'): lines of id<TAB>name. entries: every line with a valid id ({ id, name },
@@ -129,57 +122,42 @@ export function cleanName(title) {
     return String(title || '').replace(SPACE, ' ').trim();
 }
 
-/** One request to the API for up to BATCH channels: { names: Map id → name } of those YouTube has, or { stopped }:
- * 'quota' (the day's units spent), 'refused: …' (the key or the request: needs a look), 'failed: …' (no answer, or
- * its server's error twice: the next build asks again) */
+/** One request to the API for up to BATCH channels, asked once more where it got no answer or its server's error:
+ * { names: Map id → name } of those YouTube has, or { stopped }: 'quota' (the day's units spent), 'refused: …' (the
+ * key or the request: needs a look), 'failed: …' (the next build asks again) */
 async function askBatch(batch, key, get) {
     const url = `${API}?part=snippet&fields=${encodeURIComponent('items(id,snippet(title))')}&maxResults=${BATCH}`
         + `&id=${batch.join(',')}`;
-    for (let again = false; ; again = true) {
+    const once = async () => {
         let res;
         try {
             res = await get(url, {
                 headers: { 'X-Goog-Api-Key': key, Accept: 'application/json' }, signal: AbortSignal.timeout(30000)
             });
             if (res.ok) {
-                const names = new Map();
-                for (const item of (await res.json()).items || []) {
-                    names.set(item.id, cleanName(item.snippet && item.snippet.title));
-                }
-                return { names };
+                const items = (await res.json()).items || [];
+                return { names: new Map(items.map((item) => [item.id, cleanName(item.snippet && item.snippet.title)])) };
             }
         } catch (e) {
-            if (again) {
-                return { stopped: `failed: ${e.message}` };
-            }
-            continue;
+            return { stopped: `failed: ${e.message}`, again: true };
         }
-        let reason = '';
-        try {
-            const error = (await res.json()).error || {};
-            reason = (error.errors && error.errors[0] && error.errors[0].reason) || error.status || '';
-        } catch (e) {
-            // (an answer that is no JSON: its status alone)
-        }
+        const error = await res.json().then((j) => (j && j.error) || {}, () => ({}));
+        const reason = (error.errors && error.errors[0] && error.errors[0].reason) || error.status || '';
         if (/quotaExceeded|dailyLimitExceeded|rateLimitExceeded/i.test(reason)) {
             return { stopped: 'quota' };
         }
-        if (res.status < 500) {
-            return { stopped: `refused: HTTP ${res.status} ${reason}`.trimEnd() };
-        }
-        if (again) {
-            return { stopped: `failed: HTTP ${res.status} ${reason}`.trimEnd() };
-        }
-    }
+        return { stopped: `${res.status < 500 ? 'refused' : 'failed'}: HTTP ${res.status} ${reason}`.trimEnd(), again: res.status >= 500 };
+    };
+    const r = await once();
+    return r.again ? once() : r;
 }
 
 /** The names of channels (ids, in the order given) asked of YouTube's Data API with key, at most budget requests,
- * AT_ONCE at a time. found: Map id → name; none: ids YouTube answered without (no such channel, or one without a
- * name); asked: requests answered; left: ids not asked (the budget, or stopped: askBatch's, '' none). get is fetch
- * (tests give their own) */
+ * AT_ONCE at a time: { found: Map id → name ('' where YouTube answered without it: no such channel), asked: requests
+ * answered, stopped: why it stopped before all were asked, '' where it did not (the budget may still have) }. get is
+ * fetch (tests give their own) */
 export async function askNames(ids, key, get = fetch, budget = Infinity) {
     const found = new Map();
-    const none = [];
     let asked = 0;
     let stopped = '';
     let next = 0;
@@ -193,17 +171,12 @@ export async function askNames(ids, key, get = fetch, budget = Infinity) {
             }
             asked++;
             for (const id of batch) {
-                const name = r.names.get(id);
-                if (name) {
-                    found.set(id, name);
-                } else {
-                    none.push(id);
-                }
+                found.set(id, r.names.get(id) || '');
             }
         }
     };
     await Promise.all(Array.from({ length: AT_ONCE }, one));
-    return { found, none, asked, left: ids.length - found.size - none.length, stopped };
+    return { found, asked, stopped };
 }
 
 /** Hashes sorted ascending, duplicates and those in `minus` (a sorted array) removed */
@@ -305,52 +278,28 @@ export function oddities(entries) {
     return { names: ids.size, shared, channels, clashes };
 }
 
-async function download(get, url, timeout = 60000) {
-    const res = await get(url, { signal: AbortSignal.timeout(timeout) });
+async function download(get, url) {
+    const res = await get(url, { signal: AbortSignal.timeout(60000) });
     if (!res.ok) {
         throw new Error(`${url}: HTTP ${res.status}`);
     }
     return Buffer.from(await res.arrayBuffer());
 }
 
-/** The names kept by the build before (names.tsv at a web address or a path) as Map id → name ('' YouTube had none);
- * null: none kept yet (the first build: HTTP 404, no such file). Throws where it is there and cannot be read */
-async function keptNames(where, get) {
-    let text;
-    if (/^https?:/.test(where)) {
-        const res = await get(where, { signal: AbortSignal.timeout(60000) });
-        if (res.status === 404) {
-            return null;
-        }
-        if (!res.ok) {
-            throw new Error(`${where}: HTTP ${res.status}`);
-        }
-        text = await res.text();
-    } else if (!fs.existsSync(where)) {
-        return null;
-    } else {
-        text = fs.readFileSync(where, 'utf8');
-    }
-    return new Map(parseTsv(text).entries.map((e) => [e.id, e.name]));
+/** A file's text; null where there is none */
+function readIfThere(file) {
+    return file && fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : null;
 }
 
-/** theSiegs' two lists' names as Map id → name (those with one); null: not to be had (a line says why) */
+/** theSiegs' names as Map id → name (those with one); null: not to be had (a line says why) */
 async function siegsNames(from, get) {
-    const names = new Map();
     try {
-        for (const file of [SIEGS_FILES.warn, SIEGS_FILES.block]) {
-            const text = from ? fs.readFileSync(path.join(from, file), 'utf8') : (await download(get, SIEGS + file)).toString('utf8');
-            for (const e of parseTsv(text).entries) {
-                if (e.name) {
-                    names.set(e.id, e.name);
-                }
-            }
-        }
+        const texts = await Promise.all(SIEGS_FILES.map((file) => (from ? fs.promises.readFile(path.join(from, file)) : download(get, SIEGS + file))));
+        return new Map(texts.flatMap((t) => parseTsv(t.toString('utf8')).entries).filter((e) => e.name).map((e) => [e.id, e.name]));
     } catch (e) {
         console.log(`theSiegs' names not read (${e.message})`);
         return null;
     }
-    return names;
 }
 
 function args(argv) {
@@ -389,104 +338,117 @@ function args(argv) {
 export async function main(argv, deps = {}) {
     const o = args(argv);
     const get = deps.get || fetch;
-    const key = deps.key !== undefined ? deps.key : process.env.YT_API_KEY || '';
+    const key = deps.key ?? process.env.YT_API_KEY ?? '';
     const t0 = Date.now();
+    const prevText = readIfThere(o.previous);
+    const prev = prevText ? JSON.parse(prevText) : null;
     const read = o.from ? (name) => fs.promises.readFile(path.join(o.from, name)) : (name) => download(get, AISLIST + name);
     const [blockBytes, warnBytes] = await Promise.all([read(FILES.block), read(FILES.warn)]);
     const source = sourceOf(blockBytes, warnBytes);
-    let prev = null;
-    if (o.previous) {
-        try {
-            prev = JSON.parse((await download(get, o.previous, 20000)).toString('utf8'));
-        } catch (e) {
-            console.log(`previous not read (${e.message}): building`);
-        }
-        if (prev && prev.format === FORMAT && prev.source === source) {
-            console.log('unchanged');
-            return 0;
-        }
+    if (prev && prev.format === FORMAT && prev.source === source) {
+        console.log('unchanged');
+        return 0;
     }
-    const block = parseIds(blockBytes.toString('utf8'));
-    const warn = parseIds(warnBytes.toString('utf8'));
-    if (block.ids.length < o.minBlock) {
-        throw new Error(`only ${block.ids.length} blocklist channels (at least ${o.minBlock} wanted)`);
+    const [block, warn] = [[FILES.block, blockBytes], [FILES.warn, warnBytes]].map(([file, bytes]) => {
+        // (a download cut short ends inside a line)
+        if (bytes[bytes.length - 1] !== 0x0a) {
+            throw new Error(`${file} cut short: it does not end with a line's end`);
+        }
+        return parseIds(bytes.toString('utf8'));
+    });
+    const before = (prev && prev.block) || 0;
+    const least = Math.max(o.minBlock, Math.ceil(before / 2));
+    if (block.ids.length < least) {
+        throw new Error(`only ${block.ids.length} blocklist channels (at least ${o.minBlock} wanted, and half of the ${before} `
+            + 'published before)');
     }
     const all = [...new Set([...block.ids, ...warn.ids])];
     const built = o.built ?? Math.floor(Date.now() / 1000);
 
-    // The names: those kept (of the channels still listed), theSiegs' over them where there is no key or nothing
-    // kept, then YouTube's for the channels without one and for the day's seventh
-    const kept = o.names ? await keptNames(o.names, get) : null;
-    const names = new Map();
-    for (const id of kept ? all : []) {
-        if (kept.has(id)) {
-            names.set(id, kept.get(id));
-        }
+    // The names: those kept (every channel ever named); theSiegs' for a channel without one where there is no key or
+    // nothing was kept (up to SIEGS_UNTIL); YouTube's for those still without one and for the day's seventh
+    const keptText = readIfThere(o.names);
+    const kept = new Map(keptText ? parseTsv(keptText).entries.map((e) => [e.id, e.name]) : []);
+    // (names.tsv never shrinks: one holding fewer names than the list before said is lost or broken)
+    if (prev && prev.names > kept.size) {
+        throw new Error(`names.tsv holds ${kept.size} names where the list published before had ${prev.names}: not built`);
     }
-    const siegs = !key || !kept ? await siegsNames(o.from, get) : null;
-    for (const id of siegs ? all : []) {
-        if (siegs.has(id)) {
-            names.set(id, siegs.get(id));
+    const names = new Map(kept);
+    const unnamed = all.filter((id) => !names.has(id));
+    const siegs = unnamed.length && (!key || !kept.size) && built < SIEGS_UNTIL ? await siegsNames(o.from, get) : null;
+    if (siegs) {
+        for (const id of unnamed) {
+            if (siegs.has(id)) {
+                names.set(id, siegs.get(id));
+            }
         }
     }
     const today = Math.floor(built / 86400);
-    let checked = prev && Number.isInteger(prev.checked) ? prev.checked : 0;
+    // (the last day whose seventh was asked, every day's before it too; one past today is not to be trusted)
+    let checked = Number.isInteger(prev?.checked) && prev.checked <= today ? prev.checked : 0;
     let api = null;
+    let ask = [];
     if (key) {
-        const fresh = all.filter((id) => !names.has(id));
-        const again = checked === today ? [] : all.filter((id) => names.has(id) && hash(id) % RECHECK === today % RECHECK);
-        api = await askNames([...fresh, ...again], key, get, o.budget);
-        for (const [id, name] of api.found) {
-            names.set(id, name);
+        // The channels without a name first, then the sevenths of the days since checked, the oldest first (seven at
+        // most: all of them): where the budget or the quota stops a build, checked moves on by the days whose seventh
+        // was all answered, and the next one goes on from there
+        const days = [];
+        for (let day = checked + 1; day <= Math.min(today, checked + RECHECK); day++) {
+            days.push(day);
         }
-        // (a channel YouTube no longer has keeps the name it had; one that never had one is not asked every build)
-        for (const id of api.none) {
-            if (!names.has(id)) {
-                names.set(id, '');
+        const sevenths = days.map((day) => all.filter((id) => names.has(id) && hash(id) % RECHECK === day % RECHECK));
+        ask = all.filter((id) => !names.has(id)).concat(...sevenths);
+        api = await askNames(ask, key, get, o.budget);
+        // (a channel YouTube no longer has keeps the name it had)
+        for (const [id, name] of api.found) {
+            if (name || !names.has(id)) {
+                names.set(id, name);
             }
         }
-        if (!api.left) {
+        let i = 0;
+        while (i < days.length && sevenths[i].every((id) => api.found.has(id))) {
+            checked = days[i++];
+        }
+        // (a week late and all seven asked: every channel is, to today)
+        if (i === days.length) {
             checked = today;
         }
     }
     const named = all.filter((id) => names.get(id)).length;
-    const before = prev && Number.isFinite(prev.named) ? prev.named : null;
-    if (before !== null ? named < before * 0.5 : named < all.length * 0.5) {
-        throw new Error(`only ${named} of ${all.length} channels have a name`
-            + (before !== null ? ` (${before} in the list published before)` : '') + ': not published');
+    if (!named) {
+        throw new Error(`none of the ${all.length} channels has a name: not built`);
     }
 
     const entry = (id) => ({ id, name: names.get(id) || '' });
     const blockEntries = block.ids.map(entry);
     const a = arrays(blockEntries, warn.ids.map(entry));
     const bin = pack({ ...a, built });
-    const credit = CREDIT + (siegs ? '; names via theSiegs/aislist-channel-ids' : '');
     const json = {
-        format: FORMAT, built, source, block: a.blockIds.length, warn: a.warnIds.length, named, checked, bytes: bin.length,
-        credit
+        format: FORMAT, built, source, block: a.blockIds.length, warn: a.warnIds.length, named, names: names.size, checked,
+        bytes: bin.length, credit: CREDIT
     };
-    const license = `# Data licence\n\n${credit}.\n\nLicence: CC BY-NC 4.0, ${LICENSE_URL}\n\n`
+    const license = `# Data licence\n\n${CREDIT}.\n\nLicence: CC BY-NC 4.0, ${LICENSE_URL}\n\n`
         + 'Changes made: names and ids hashed (FNV-1a, 32 bits); a channel on both lists is kept on the blocklist only. '
-        + 'names.tsv: the lists\' channels by id, each with its name on YouTube.\n';
-    const namesText = '! The channels on AiSList\'s lists (https://github.com/Override92/AiSList, CC BY-NC 4.0) by id, each '
-        + 'with its name on YouTube as last asked\n! (a line without a name: YouTube has no such channel). Kept from one '
+        + 'names.tsv: every channel the lists have had, by id, each with its name on YouTube.\n';
+    const namesText = '! The channels AiSList\'s lists (https://github.com/Override92/AiSList, CC BY-NC 4.0) have had, by id, '
+        + 'each with its name on YouTube as last asked\n! (a line without a name: YouTube has no such channel). Kept from one '
         + 'build to the next: build.mjs\n'
-        + all.filter((id) => names.has(id)).sort().map((id) => `${id}\t${names.get(id)}\n`).join('');
+        + [...names.keys()].sort().map((id) => `${id}\t${names.get(id)}\n`).join('');
     fs.mkdirSync(o.out, { recursive: true });
     fs.writeFileSync(path.join(o.out, 'aislist.bin'), bin);
     fs.writeFileSync(path.join(o.out, 'aislist.json'), JSON.stringify(json) + '\n');
     fs.writeFileSync(path.join(o.out, 'LICENSE-DATA.md'), license);
     fs.writeFileSync(path.join(o.out, 'names.tsv'), namesText);
     const odd = oddities(blockEntries);
+    const answers = api ? [...api.found.values()] : [];
     console.log(`source ${source}`);
     console.log(`block: ${a.blockIds.length} ids, ${a.blockNames.length} names, ${block.bad} bad lines skipped`);
     console.log(`warn: ${a.warnIds.length} ids, ${a.warnNames.length} names, ${warn.bad} bad lines skipped, `
         + `${a.both} on the blocklist too`);
-    console.log(`names: ${named} of ${all.length} channels, ${kept ? kept.size : 'none'} kept before`
-        + (siegs ? `, theSiegs' ${siegs.size} read` : '')
-        + (api ? `, YouTube asked ${api.asked} times: ${api.found.size} named, ${api.none.length} not there`
-            + (api.left ? `, ${api.left} not asked` : '') + (api.stopped ? ` (${api.stopped})` : '') : ', no key: none asked')
-        + `; without one ${all.length - named}`);
+    console.log(`names: ${named} of ${all.length} channels; ${kept.size} kept before, ${names.size} kept now`
+        + (siegs ? `; theSiegs' read (${unnamed.filter((id) => siegs.has(id)).length} taken)` : '')
+        + (api ? `; YouTube asked ${api.asked} times: ${answers.filter(Boolean).length} named, ${answers.filter((n) => !n).length} `
+            + `not there, ${ask.length - api.found.size} not asked${api.stopped ? ` (${api.stopped})` : ''}` : '; no key: YouTube not asked'));
     console.log(`blocklist names: ${odd.names} distinct, ${odd.shared} shared by several channels (${odd.channels} `
         + `channels), ${odd.clashes} hash clashes`);
     console.log(`aislist.bin ${bin.length} bytes (gzip ${zlib.gzipSync(bin, { level: 9 }).length}), aislist.json `
