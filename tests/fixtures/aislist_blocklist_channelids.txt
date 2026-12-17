@@ -1,0 +1,12 @@
+﻿! AI Block Community Blocklist - Channel IDs (High Confidence)
+! License: CC BY-NC 4.0
+
+UCaaaaaaaaaaaaaaaaaaaaaa
+UCbbbbbbbbbbbbbbbbbbbbbb
+UCcccccccccccccccccccccc
+UCdddddddddddddddddddddd
+UCeeeeeeeeeeeeeeeeeeeeee
+UCnot-an-id
+UC-_-_-_-_-_-_-_-_-_-_-_
+UCaaaaaaaaaaaaaaaaaaaaaa
+UCiiiiiiiiiiiiiiiiiiiiii

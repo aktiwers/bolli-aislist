@@ -1,6 +1,7 @@
-// trigger/worker.js: the job started only where theSiegs' source commit differs from the published list's, or where
-// none is published, and its run named by it; not while one for that commit runs, nor after three for it failed;
-// nothing started where a request failed; the start's request as GitHub's API wants it.
+// trigger/worker.js: the job started only where AiSList's two lists' version (their files' hashes in GitHub's listing)
+// differs from the published list's, or where none is published, and its run named by it; not while one for that
+// version runs, nor after three for it failed; nothing started where a request failed or the listing lacks a list; the
+// listing and the start asked as GitHub's API wants, with the token.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { look } from '../trigger/worker.js';
@@ -19,36 +20,41 @@ function fake(replies) {
     return { get, asked };
 }
 const env = { GITHUB_TOKEN: 'token' };
-const stats = (commit) => ({ status: 200, body: { source_commit: commit } });
-const published = (commit) => ({ status: 200, body: { source: commit } });
-const runs = (...list) => ({ status: 200, body: { workflow_runs: list.map(([commit, status, conclusion]) => ({ display_title: 'aislist ' + commit, status, conclusion })) } });
+// (a version in the trigger's form: each of the two files' hash, its first 12 characters)
+const SHA = { abc: ['a'.repeat(40), 'b'.repeat(40)], def: ['d'.repeat(40), 'e'.repeat(40)] };
+const VERSION = { abc: 'a'.repeat(12) + '.' + 'b'.repeat(12), def: 'd'.repeat(12) + '.' + 'e'.repeat(12) };
+const listing = (v) => ({ status: 200, body: [{ name: 'aislist_blocklist.txt', sha: 'f'.repeat(40) },
+    { name: 'aislist_blocklist_channelids.txt', sha: SHA[v][0] }, { name: 'aislist_warnlist_channelids.txt', sha: SHA[v][1] }] });
+const published = (v) => ({ status: 200, body: { source: VERSION[v] } });
+const runs = (...list) => ({ status: 200, body: { workflow_runs: list.map(([v, status, conclusion]) => ({ display_title: 'aislist ' + VERSION[v], status, conclusion })) } });
 const started = (f) => f.asked.filter((a) => /dispatches$/.test(a.url));
 
 test('the same source: nothing more asked, nothing started', async () => {
-    const f = fake({ 'stats.json': stats('abc'), 'aislist.json': published('abc') });
+    const f = fake({ AiSList: listing('abc'), 'aislist.json': published('abc') });
     assert.equal(await look(env, f.get), 'unchanged');
     assert.equal(f.asked.length, 2);
 });
 
 test('a newer source: the job started for it, as GitHub\'s API wants', async () => {
-    const f = fake({ 'stats.json': stats('def'), 'aislist.json': published('abc'), runs: runs(['abc', 'completed', 'success']), dispatches: { status: 204 } });
+    const f = fake({ AiSList: listing('def'), 'aislist.json': published('abc'), runs: runs(['abc', 'completed', 'success']), dispatches: { status: 204 } });
     assert.equal(await look(env, f.get), 'started');
     const [start] = started(f);
     assert.equal(start.url, 'https://api.github.com/repos/aktiwers/bolli-aislist/actions/workflows/aislist.yml/dispatches');
     assert.equal(start.init.method, 'POST');
     assert.equal(start.init.headers.Authorization, 'Bearer token');
     assert.ok(start.init.headers['User-Agent']);
-    assert.deepEqual(JSON.parse(start.init.body), { ref: 'main', inputs: { source: 'def' } });
+    assert.deepEqual(JSON.parse(start.init.body), { ref: 'main', inputs: { source: VERSION.def } });
+    assert.equal(f.asked.find((a) => /AiSList\/contents\/AiSList/.test(a.url)).init.headers.Authorization, 'Bearer token', 'the listing asked with the token');
     assert.equal(f.asked.find((a) => /\/runs\?/.test(a.url)).init.headers.Authorization, 'Bearer token', 'the runs asked with the token');
 });
 
 test('nothing published yet: the job started', async () => {
-    const f = fake({ 'stats.json': stats('def'), 'aislist.json': { status: 404 }, runs: runs(), dispatches: { status: 204 } });
+    const f = fake({ AiSList: listing('def'), 'aislist.json': { status: 404 }, runs: runs(), dispatches: { status: 204 } });
     assert.equal(await look(env, f.get), 'started');
 });
 
 test('a run for that commit under way: none more; three failed for it: left alone until another commit; two failed: once more', async () => {
-    const base = { 'stats.json': stats('def'), 'aislist.json': published('abc'), dispatches: { status: 204 } };
+    const base = { AiSList: listing('def'), 'aislist.json': published('abc'), dispatches: { status: 204 } };
     const running = fake({ ...base, runs: runs(['def', 'in_progress', null]) });
     assert.equal(await look(env, running.get), 'under way');
     assert.equal(started(running).length, 0);
@@ -60,17 +66,22 @@ test('a run for that commit under way: none more; three failed for it: left alon
 });
 
 test('FORCE (trying the token): the job started though the source is the same', async () => {
-    const f = fake({ 'stats.json': stats('abc'), 'aislist.json': published('abc'), runs: runs(), dispatches: { status: 204 } });
+    const f = fake({ AiSList: listing('abc'), 'aislist.json': published('abc'), runs: runs(), dispatches: { status: 204 } });
     assert.equal(await look({ ...env, FORCE: '1' }, f.get), 'started');
 });
 
-test('the source not readable, the runs not readable, or the start refused: an error, nothing started', async () => {
-    const down = fake({ 'stats.json': new Error('network'), 'aislist.json': published('abc') });
+test('the listing not readable or without a list, the runs not readable, or the start refused: an error, nothing started', async () => {
+    const down = fake({ AiSList: new Error('network'), 'aislist.json': published('abc') });
     await assert.rejects(look(env, down.get), /network/);
     assert.equal(started(down).length, 0);
-    const noRuns = fake({ 'stats.json': stats('def'), 'aislist.json': published('abc'), runs: { status: 401 } });
+    const short = fake({ AiSList: { status: 200, body: [{ name: 'aislist_blocklist_channelids.txt', sha: 'a'.repeat(40) }] }, 'aislist.json': published('abc'), runs: runs(), dispatches: { status: 204 } });
+    await assert.rejects(look(env, short.get), /without aislist_warnlist_channelids\.txt/);
+    assert.equal(started(short).length, 0);
+    const limited = fake({ AiSList: { status: 403, body: { message: 'rate limit' } }, 'aislist.json': published('abc') });
+    await assert.rejects(look(env, limited.get), /HTTP 403/);
+    const noRuns = fake({ AiSList: listing('def'), 'aislist.json': published('abc'), runs: { status: 401 } });
     await assert.rejects(look(env, noRuns.get), /HTTP 401/);
     assert.equal(started(noRuns).length, 0);
-    const refused = fake({ 'stats.json': stats('def'), 'aislist.json': published('abc'), runs: runs(), dispatches: { status: 401, body: { message: 'Bad credentials' } } });
+    const refused = fake({ AiSList: listing('def'), 'aislist.json': published('abc'), runs: runs(), dispatches: { status: 401, body: { message: 'Bad credentials' } } });
     await assert.rejects(look(env, refused.get), /HTTP 401/);
 });

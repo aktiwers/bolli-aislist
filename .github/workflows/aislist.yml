@@ -1,9 +1,11 @@
-# AiSList for Bolli YouTube: packs theSiegs/aislist-channel-ids' lists (updated about twice a day) into aislist.bin
-# with build.mjs and publishes it as the single commit of the orphan branch `list` (force-pushed, so the repository's
-# history does not grow by a file a run). When the published aislist.json already names the lists' source commit,
-# build.mjs writes nothing and nothing is pushed. Started by trigger/ (a Cloudflare timer, hourly, only where the
-# source changed; its run named by that commit) or by hand. No schedule: GitHub's never ran it, and a workflow with
-# one is switched off after 60 days without activity in a public repository, which would stop the trigger's starts.
+# AiSList for Bolli YouTube: packs AiSList's two lists by channel id (updated about three times a day), each channel
+# with its name (kept in names.tsv from one run to the next; YouTube's Data API asked for new ones where YT_API_KEY is
+# set), into aislist.bin with build.mjs and publishes it as the single commit of the orphan branch `list`
+# (force-pushed, so the repository's history does not grow by a file a run). When the published aislist.json already
+# names the lists' version, build.mjs writes nothing and nothing is pushed. Started by trigger/ (a Cloudflare timer,
+# hourly, only where the lists changed; its run named by their version) or by hand. No schedule: GitHub's never ran
+# it, and a workflow with one is switched off after 60 days without activity in a public repository, which would stop
+# the trigger's starts. A key YouTube refuses: the list is still published (with the names it had), then the run fails.
 name: aislist
 run-name: aislist ${{ inputs.source || 'by hand' }}
 
@@ -11,7 +13,7 @@ on:
   workflow_dispatch:
     inputs:
       source:
-        description: "theSiegs' source commit the start is for (the trigger gives it)"
+        description: "the lists' version the start is for (the trigger gives it)"
         required: false
 
 permissions:
@@ -35,9 +37,15 @@ jobs:
           node-version: 22
 
       - name: Build
-        run: >
-          node build.mjs --out "$RUNNER_TEMP/aislist"
-          --previous "https://raw.githubusercontent.com/${{ github.repository }}/list/aislist.json"
+        id: build
+        env:
+          YT_API_KEY: ${{ secrets.YT_API_KEY }}
+          LIST: https://raw.githubusercontent.com/${{ github.repository }}/list
+        run: |
+          code=0
+          node build.mjs --out "$RUNNER_TEMP/aislist" --previous "$LIST/aislist.json" --names "$LIST/names.tsv" || code=$?
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          [ "$code" = 0 ] || [ "$code" = 3 ]
 
       - name: Publish to the list branch
         env:
@@ -53,6 +61,12 @@ jobs:
           git init -q -b list
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git add aislist.bin aislist.json LICENSE-DATA.md
+          git add aislist.bin aislist.json LICENSE-DATA.md names.tsv
           git commit -q -m "AiSList $(node -p "require('./aislist.json').source")"
           git push -q --force "https://x-access-token:${TOKEN}@github.com/${REPO}" HEAD:list
+
+      - name: YouTube refused the key
+        if: steps.build.outputs.code == '3'
+        run: |
+          echo "The list is published with the names it had; YouTube's Data API refused YT_API_KEY (the build's log says why)."
+          exit 1

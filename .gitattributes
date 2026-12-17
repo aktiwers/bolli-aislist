@@ -1,0 +1,2 @@
+# The fixtures' bytes are what the tests hash (a BOM, a CRLF line): never converted
+tests/fixtures/* -text
