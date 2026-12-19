@@ -14,7 +14,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { askNames, blobSha, cleanName, hash, main, pack, parseIds, parseTsv, RECHECK, sourceOf, unescapeXml, unpack } from '../build.mjs';
+import { askNames, BEHIND_MOST, blobSha, cleanName, GONE_RECHECK, hash, main, pack, parseIds, parseTsv, RECHECK, sourceOf, unescapeXml, unpack } from '../build.mjs';
 
 const BUILD = fileURLToPath(new URL('../build.mjs', import.meta.url));
 const FIXTURES = fileURLToPath(new URL('./fixtures/', import.meta.url));
@@ -182,7 +182,7 @@ test('YouTube asked by the channels\' feeds for the channels without a name and 
     const { f, json, names } = read(out);
     assert.deepEqual([...f.blockNames], hashes('AI Stories', 'Café & co ☕', 'Chloe\'s kitchen 💖', 'Both <Lists>', 'New AI'));
     assert.equal(names.get(I), 'New AI');
-    // (D: YouTube has no such channel: kept without a name, asked again only in its sixtieth)
+    // (D: YouTube has no such channel: kept without a name, asked again in its sixtieth and its seventh)
     assert.equal(names.get(D), '');
     assert.ok(names.has(D));
     assert.equal(json.named, 9);
@@ -361,6 +361,46 @@ test('YouTube saying "not there" for most named channels of the day\'s part: non
     assert.ok(!r.lines.some((l) => /none taken/.test(l)));
     assert.equal(r.names.get(fresh), '');
     assert.equal(r.json.checked, TODAY);
+});
+
+test('a channel YouTube said it has not: asked again in its seventh of the days (GONE_RECHECK) besides its sixtieth, its name taken where the feed has one now; not on another day', async () => {
+    const listed = [A, B, C, D, E, BOTH, I, F, G, H];
+    const sixtieth = (id) => hash(id) % RECHECK === TODAY % RECHECK;
+    const seventh = listed.filter((id) => hash(id) % GONE_RECHECK === TODAY % GONE_RECHECK && !sixtieth(id));
+    const other = listed.filter((id) => hash(id) % GONE_RECHECK !== TODAY % GONE_RECHECK && !sixtieth(id));
+    assert.ok(seventh.length && other.length, 'the fixtures have both');
+    const kept = namesFile(listed.map((id) => [id, id === seventh[0] || id === other[0] ? '' : 'n' + id]));
+    const yesterday = previous({ format: 1, source: 'older', checked: TODAY - 1, names: listed.length });
+    const out = tmp();
+    const api = youtube({ [seventh[0]]: 'Back again', [other[0]]: 'Not asked' });
+    assert.equal((await run(args(out, '--previous', yesterday, '--names', kept), { get: api.get })).code, 0);
+    assert.ok(api.asked.includes(seventh[0]), 'its seventh: asked');
+    assert.ok(!api.asked.includes(other[0]), 'another day\'s: not');
+    assert.equal(new Set(api.asked).size, api.asked.length, 'each once');
+    const { names } = read(out);
+    assert.equal(names.get(seventh[0]), 'Back again');
+    assert.equal(names.get(other[0]), '');
+});
+
+test('YouTube stopping the asking (429): the list written, exit 0 while few channels are left never asked; more than BEHIND_MOST left, exit 3 (mailed)', async () => {
+    const dir = tmp();
+    const ids = Array.from({ length: BEHIND_MOST }, (_, i) => 'UC' + String(i).padStart(22, '0'));
+    const named = ID('n');
+    fs.copyFileSync(WARN_FILE, path.join(dir, 'aislist_warnlist_channelids.txt'));
+    const build = async (list) => {
+        fs.writeFileSync(path.join(dir, 'aislist_blocklist_channelids.txt'), [named, ...list].join('\n') + '\n');
+        const out = tmp();
+        const r = await run(['--from', dir, '--out', out, '--min-block', '1', '--built', String(BUILT), '--names', namesFile([[named, 'Named']])],
+            { get: youtube({}, [429]).get });
+        return { ...r, json: read(out).json };
+    };
+    let r = await build(ids.slice(0, 10));
+    assert.equal(r.code, 0, 'ten left: the next build asks them');
+    assert.equal(r.json.named, 1);
+    r = await build(ids);
+    assert.equal(r.code, 3);
+    assert.equal(r.json.named, 1, 'written all the same');
+    assert.ok(r.lines.some((l) => /\d+ channels never asked of YouTube \(too many: HTTP 429\)/.test(l)), r.lines.join('\n'));
 });
 
 test('YouTube refusing the feeds (FAILS_MOST in a row): the list written with the names it has, exit 3', async () => {

@@ -15,7 +15,8 @@
 // channel's public feed (youtube.com/feeds/videos.xml?channel_id=…: no key, no account; its name the feed's author;
 // 404: no such channel), one request a channel, AT_ONCE at a time, at most --budget channels a build, for each
 // channel without a name and for a sixtieth of all each day (RECHECK; the days without a build are
-// caught up at the next ones: a channel renamed is found within about two months). The first build, with nothing
+// caught up at the next ones: a channel renamed is found within about two months); a channel YouTube said it has not is
+// asked again within a week as well (GONE_RECHECK: a feed's passing 404 costs no more). The first build, with nothing
 // kept, takes theSiegs/aislist-channel-ids' names first (the same lists with names, until 2027-01-17).
 // (On the TV, Home's tiles carry no channel id, the other screens' mostly do: so the names.)
 //
@@ -28,8 +29,9 @@
 // short); fewer blocklist channels than --min-block (10,000) or than half the list published before; names.tsv
 // holding fewer names than the list published before said it had (it never shrinks); or no channel with a name.
 // Exit 3 with the list written: YouTube refused the feeds (HTTP 403 or the like) or answered with something else, for
-// FAILS_MOST channels in a row (the list goes out with the names it has; the run is to fail after it, so it is
-// mailed).
+// FAILS_MOST channels in a row, or more than BEHIND_MOST channels are left never asked (YouTube stopping the builds'
+// asking by 429 or failing, build after build: one build stopped so is let be, its channels asked by the next). The
+// list goes out with the names it has; the run is to fail after it, so it is mailed.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -51,6 +53,12 @@ const AT_ONCE = 4;
 /** Each channel's name is asked anew every this many days (a sixtieth of them a day: ~1,500 of ~89,000, within the
  * budget with room for new channels and the lists' growth) */
 export const RECHECK = 60;
+/** A channel kept without a name (YouTube said it has none) is asked again every this many days besides (a seventh of
+ * them a day, a build's day): a feed that answered 404 in passing for a channel that is there names it within a week */
+export const GONE_RECHECK = 7;
+/** More channels than this left never asked after a build (no name, not even "not there") fail the run, mailed: the
+ * names falling behind (a build's budget asks 3,000; a day's new channels are tens) */
+export const BEHIND_MOST = 1000;
 /** Channels whose feed failed in a row (no answer, a server's error, a refusal, not a feed) that stop a build's asking:
  * one channel's failing is that channel's, skipped (asked again by the next build), this many in a row YouTube's */
 const FAILS_MOST = 8;
@@ -435,7 +443,10 @@ export async function main(argv, deps = {}) {
         days.push(day);
     }
     const parts = days.map((day) => sixtieths[day % RECHECK]);
-    const ask = all.filter((id) => !names.has(id)).concat(...parts);
+    // (the channels YouTube said it has not: also today's seventh of them, those not due in a sixtieth anyway)
+    const due = new Set(parts.flat());
+    const gone = all.filter((id) => names.get(id) === '' && hash(id) % GONE_RECHECK === today % GONE_RECHECK && !due.has(id));
+    const ask = all.filter((id) => !names.has(id)).concat(gone, ...parts);
     const yt = await askNames(ask, get, o.budget);
     // (YouTube saying most channels it had named are not there is YouTube's trouble: none of its "not there" taken this
     // build, the channels asked again by the next)
@@ -502,6 +513,12 @@ export async function main(argv, deps = {}) {
     if (/^(refused|changed)/.test(yt.stopped)) {
         console.error(`aislist: YouTube's feeds ${yt.stopped}, ${FAILS_MOST} channels in a row: the list is written with `
             + 'the names it had');
+        return 3;
+    }
+    const behind = all.filter((id) => !names.has(id)).length;
+    if (behind > BEHIND_MOST) {
+        console.error(`aislist: ${behind} channels never asked of YouTube${yt.stopped ? ` (${yt.stopped})` : ''}: the list is `
+            + 'written with the names it had');
         return 3;
     }
     return 0;
