@@ -29,9 +29,10 @@
 // short); fewer blocklist channels than --min-block (10,000) or than half the list published before; names.tsv
 // holding fewer names than the list published before said it had (it never shrinks); or no channel with a name.
 // Exit 3 with the list written: YouTube refused the feeds (HTTP 403 or the like) or answered with something else, for
-// FAILS_MOST channels in a row, or more than BEHIND_MOST channels are left never asked (YouTube stopping the builds'
-// asking by 429 or failing, build after build: one build stopped so is let be, its channels asked by the next). The
-// list goes out with the names it has; the run is to fail after it, so it is mailed.
+// FAILS_MOST channels in a row, or more than BEHIND_MOST channels are left never asked, or the recheck is more than
+// LAG_MOST days behind and this build moved it on by none (YouTube stopping the builds' asking by 429 or failing, build
+// after build: one build stopped so is let be, its channels asked by the next). The list goes out with the names it
+// has; the run is to fail after it, so it is mailed.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -59,6 +60,9 @@ export const GONE_RECHECK = 7;
 /** More channels than this left never asked after a build (no name, not even "not there") fail the run, mailed: the
  * names falling behind (a build's budget asks 3,000; a day's new channels are tens) */
 export const BEHIND_MOST = 1000;
+/** The recheck this many days behind with no day of it answered by a build fails the run, mailed (a build after a
+ * pause in AiSList's changes catches up by its budget, moving it on) */
+export const LAG_MOST = 7;
 /** Channels whose feed failed in a row (no answer, a server's error, a refusal, not a feed) that stop a build's asking:
  * one channel's failing is that channel's, skipped (asked again by the next build), this many in a row YouTube's */
 const FAILS_MOST = 8;
@@ -429,6 +433,7 @@ export async function main(argv, deps = {}) {
     // caught up within the budget, and not one old day at a time)
     const was = prev?.checked;
     let checked = Number.isInteger(was) && was > 0 && was <= today ? Math.max(was, today - RECHECK) : today - 1;
+    const from = checked;
     // The channels without a name first, then the sixtieths of the days since checked, the oldest first: where the
     // budget or YouTube stops a build, checked moves on by the days whose sixtieth was all answered, and the next one
     // goes on from there
@@ -443,10 +448,10 @@ export async function main(argv, deps = {}) {
         days.push(day);
     }
     const parts = days.map((day) => sixtieths[day % RECHECK]);
-    // (the channels YouTube said it has not: also today's seventh of them, those not due in a sixtieth anyway)
-    const due = new Set(parts.flat());
-    const gone = all.filter((id) => names.get(id) === '' && hash(id) % GONE_RECHECK === today % GONE_RECHECK && !due.has(id));
-    const ask = all.filter((id) => !names.has(id)).concat(gone, ...parts);
+    // (the channels YouTube said it has not: also today's seventh of them, by the day's first build, as its sixtieth;
+    // each channel asked once)
+    const gone = from < today ? all.filter((id) => names.get(id) === '' && hash(id) % GONE_RECHECK === today % GONE_RECHECK) : [];
+    const ask = [...new Set(all.filter((id) => !names.has(id)).concat(gone, ...parts))];
     const yt = await askNames(ask, get, o.budget);
     // (YouTube saying most channels it had named are not there is YouTube's trouble: none of its "not there" taken this
     // build, the channels asked again by the next)
@@ -519,6 +524,11 @@ export async function main(argv, deps = {}) {
     if (behind > BEHIND_MOST) {
         console.error(`aislist: ${behind} channels never asked of YouTube${yt.stopped ? ` (${yt.stopped})` : ''}: the list is `
             + 'written with the names it had');
+        return 3;
+    }
+    if (today - checked > LAG_MOST && checked === from) {
+        console.error(`aislist: the recheck ${today - checked} days behind and not moved on${yt.stopped ? ` (${yt.stopped})` : ''}: `
+            + 'the list is written with the names it had');
         return 3;
     }
     return 0;

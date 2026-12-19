@@ -14,7 +14,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { askNames, BEHIND_MOST, blobSha, cleanName, GONE_RECHECK, hash, main, pack, parseIds, parseTsv, RECHECK, sourceOf, unescapeXml, unpack } from '../build.mjs';
+import { askNames, BEHIND_MOST, blobSha, cleanName, GONE_RECHECK, hash, LAG_MOST, main, pack, parseIds, parseTsv, RECHECK, sourceOf, unescapeXml, unpack } from '../build.mjs';
 
 const BUILD = fileURLToPath(new URL('../build.mjs', import.meta.url));
 const FIXTURES = fileURLToPath(new URL('./fixtures/', import.meta.url));
@@ -344,14 +344,15 @@ test('YouTube saying "not there" for most named channels of the day\'s part: non
     fs.copyFileSync(WARN_FILE, path.join(dir, 'aislist_warnlist_channelids.txt'));
     const kept = namesFile(ids.map((id) => [id, 'n' + id]));
     const prev = previous({ format: 1, source: 'older', checked: TODAY - 61 });
-    const build = async (channels) => {
+    const build = async (channels, code = 0) => {
         const out = tmp();
         const ran = await run(['--from', dir, '--out', out, '--min-block', '1', '--built', String(BUILT), '--names', kept, '--previous', prev],
             { get: youtube(channels).get });
-        assert.equal(ran.code, 0);
+        assert.equal(ran.code, code);
         return { ...read(out), lines: ran.lines };
     };
-    let r = await build({});
+    // (the recheck 60 days behind and not moved on: written, mailed, LAG_MOST)
+    let r = await build({}, 3);
     assert.ok(r.lines.some((l) => /"not there" for 400 of 400 named channels: none taken/.test(l)));
     assert.ok(!r.names.has(fresh), 'the new channel left without a name: asked again');
     assert.equal(r.json.checked, TODAY - RECHECK, 'no day counted as asked');
@@ -380,11 +381,16 @@ test('a channel YouTube said it has not: asked again in its seventh of the days 
     const { names } = read(out);
     assert.equal(names.get(seventh[0]), 'Back again');
     assert.equal(names.get(other[0]), '');
+    // (a second build the same day: its sixtieth and its seventh asked already)
+    const again = youtube({ [seventh[0]]: 'Back again' });
+    const today = previous({ format: 1, source: 'older', checked: TODAY, names: listed.length });
+    assert.equal((await run(args(tmp(), '--previous', today, '--names', kept), { get: again.get })).code, 0);
+    assert.ok(!again.asked.includes(seventh[0]), 'not asked again that day');
 });
 
 test('YouTube stopping the asking (429): the list written, exit 0 while few channels are left never asked; more than BEHIND_MOST left, exit 3 (mailed)', async () => {
     const dir = tmp();
-    const ids = Array.from({ length: BEHIND_MOST }, (_, i) => 'UC' + String(i).padStart(22, '0'));
+    const ids = Array.from({ length: BEHIND_MOST + 1 }, (_, i) => 'UC' + String(i).padStart(22, '0'));
     const named = ID('n');
     fs.copyFileSync(WARN_FILE, path.join(dir, 'aislist_warnlist_channelids.txt'));
     const build = async (list) => {
@@ -401,6 +407,23 @@ test('YouTube stopping the asking (429): the list written, exit 0 while few chan
     assert.equal(r.code, 3);
     assert.equal(r.json.named, 1, 'written all the same');
     assert.ok(r.lines.some((l) => /\d+ channels never asked of YouTube \(too many: HTTP 429\)/.test(l)), r.lines.join('\n'));
+});
+
+test('the recheck more than LAG_MOST days behind and not moved on by a build (YouTube answering 429 build after build): exit 3; moved on by one, as after a pause in AiSList\'s changes: exit 0', async () => {
+    const listed = [A, B, C, D, E, BOTH, I, F, G, H];
+    const kept = namesFile(listed.map((id) => [id, 'n' + id]));
+    // (the last day asked more than LAG_MOST days back, the one after it A's sixtieth: A asked first, and refused. With
+    // ten channels most days' sixtieths are empty, which count as answered; the lists' ~89,000 fill every one)
+    let last = TODAY - LAG_MOST - 1;
+    while ((last + 1) % RECHECK !== hash(A) % RECHECK) {
+        last--;
+    }
+    const lagging = previous({ format: 1, source: 'older', checked: last, names: listed.length });
+    let r = await run(args(tmp(), '--previous', lagging, '--names', kept), { get: youtube({}, [429]).get });
+    assert.equal(r.code, 3);
+    assert.ok(r.lines.some((l) => /the recheck \d+ days behind and not moved on \(too many: HTTP 429\)/.test(l)), r.lines.join('\n'));
+    r = await run(args(tmp(), '--previous', lagging, '--names', kept), { get: youtube(Object.fromEntries(listed.map((id) => [id, 'n' + id]))).get });
+    assert.equal(r.code, 0, 'answered: moved on');
 });
 
 test('YouTube refusing the feeds (FAILS_MOST in a row): the list written with the names it has, exit 3', async () => {
