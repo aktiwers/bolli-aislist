@@ -35,7 +35,7 @@ node build.mjs --out <dir> [--previous <the published aislist.json>] [--names <t
 | `--from` | reads `aislist_blocklist_channelids.txt` and `aislist_warnlist_channelids.txt` (and theSiegs' `aislist_blocklist_channels.tsv` and `aislist_warnlist_channels.tsv` where they are there) from a folder instead of downloading them (tests, offline runs) |
 | `--min-block` | the fewest blocklist channels accepted, 10,000 by default (the tests set 1) |
 | `--built` | the build time to write, unix seconds (now by default) |
-| `--budget` | the most requests to YouTube's Data API in a run, 2,000 by default (100,000 channels) |
+| `--budget` | the most channels asked of YouTube in a run (one request each, a failed one asked once more), 3,000 by default |
 
 The workflow hands over the published `aislist.json` and `names.tsv` from a checkout of the `list` branch (in a
 fresh copy of this repository, without that branch, the checkout fails: make the first list by hand and push it there
@@ -52,7 +52,8 @@ names where needed, and YouTube. It aborts with exit 1, writing nothing, when:
   one is lost or broken, and a list built from it would no longer mark those channels' tiles;
 - no channel has a name.
 
-TVs then keep the last list. A build takes about half a second, and a few seconds more where YouTube is asked.
+TVs then keep the last list. A build takes about half a second, and about a minute more where YouTube is asked for
+the day's channels (~1,500 feeds, four at a time).
 
 ## The names
 
@@ -60,25 +61,29 @@ Each listed channel's name, from three places in this order:
 
 1. `names.tsv` as the build before published it: every channel the lists have had, also one they no longer have
    (AiSList takes some off and puts them back), so a name once kept changes only by YouTube's answer.
-2. theSiegs' lists (`id<TAB>name`), for a channel without one, where `YT_API_KEY` is not set or nothing was kept,
-   until 2027-01-17 (theSiegs' end: never asked after).
-3. YouTube's Data API (`channels.list`, `part=snippet`, 50 channels a request, one unit each of the 10,000 a day a key
-   has), where `YT_API_KEY` is set: for the channels still without one, then for a seventh of all each day
-   (`hash(id) % 7`, a day without a build caught up at the next, the oldest first: a channel renamed is found within a
-   week; about 260 units a day; the first build with a key asks all, about 1,800). Where `--budget` or the quota stops
-   a build, the days whose seventh was all answered count as asked and the next build goes on from there. The key goes in a header,
-   never in an address. A channel YouTube no longer has keeps the name it had; one it never had keeps none (asked
-   again in its seventh). The day's quota spent: the rest waits for the next build. The key refused: the list is
-   written with the names it had and the run exits 3 (published, then failed: GitHub mails it).
+2. theSiegs' lists (`id<TAB>name`), for the first build (nothing kept), until 2027-01-17 (theSiegs' end: never
+   asked after).
+3. YouTube, by each channel's public feed (`https://www.youtube.com/feeds/videos.xml?channel_id=UC…`: no key, no
+   account; the name is the feed's `<author><name>`, read whole, 19–33 KB; HTTP 404: no such channel), one request a
+   channel, four at a time: for the channels still without one, then for a
+   sixtieth of all each day (`hash(id) % 60`, the days without a build caught up at the next ones, the oldest first,
+   from 60 days back at most; the first build asks the day's own: a channel renamed is found within about two months;
+   about 1,500 requests a day). Where
+   `--budget` or YouTube stops a build, the days whose sixtieth was all answered count as asked and the next build
+   goes on from there. A channel YouTube no longer has keeps the name it had; one it never had keeps none (asked again
+   in its sixtieth). HTTP 429 (too many): the rest waits for the next build. A channel whose feed fails (no answer or
+   a server's error, each asked once more; refused, 403 and the like; an answer that is not a feed) is skipped and
+   asked again by the next build; 8 channels in a row are YouTube's trouble and stop the build's asking. Refused or
+   not a feed 8 times in a row: the list is written with the names it had and the run exits 3 (published, then
+   failed: GitHub mails it). "Not there" for most of the named channels a build asks (20 at least) is YouTube's
+   trouble too: none of that build's "not there" is taken.
+   (No API key: the feeds give the name alone, which is all that is needed. YouTube's Data API would answer 50
+   channels a request, but needs a key in this repository's secrets.)
 
 A name is cleaned as theSiegs' were (runs of whitespace one space, none at its ends: Python's `str.split()`), so a name
 asked here hashes as the one it replaces. `names.tsv` is UTF-8, `! ` comment lines, then `UC…<TAB>name` sorted by id;
-an empty name: YouTube has no such channel. Without a key, channels AiSList adds after theSiegs stop have no name:
-their Shorts are still found by id, their tiles are not.
-
-The key: a Google Cloud project with the YouTube Data API v3 enabled, an API key restricted to that API (Credentials →
-Create credentials → API key), set as this repository's secret `YT_API_KEY` (Settings → Secrets and variables →
-Actions). No billing account is needed.
+an empty name: YouTube has no such channel. On the TV, Home's tiles carry no channel id (the other screens' mostly
+do), so a channel is found there by its name alone.
 
 ## The source
 
@@ -118,9 +123,9 @@ Names are not unique: on 2026-12-17 1,709 of the blocklist's 84,044 distinct nam
 
 `aislist.json` beside it: `{ format, built, source, block, warn, named, names, checked, bytes, credit }` (`source` is
 the lists' version; `block` and `warn` count channels, by id; `named` the listed channels with a name; `names` the
-channels in `names.tsv`; `checked` the last day, in days since 1970, whose seventh was all asked, every day's before it too; `bytes` the
-bin's size). `LICENSE-DATA.md` carries the
-credit and the licence. Bolli YouTube reads `format`, `built`, `block` and `warn`.
+channels in `names.tsv`; `checked` the last day, in days since 1970, whose sixtieth was all asked, every day's before
+it too; `bytes` the bin's size). `LICENSE-DATA.md` carries the credit and the licence. Bolli YouTube reads `format`,
+`built`, `block` and `warn`.
 
 ## How it is published
 

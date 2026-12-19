@@ -11,12 +11,13 @@
 // The names: a tile on the TV carries its channel's name and not its id, so the file holds each channel's name beside
 // its id, and AiSList publishes ids alone. They are kept from one build to the next in names.tsv (id<TAB>name; a line
 // without a name: YouTube has no such channel), every channel ever named, also one that has left the lists (AiSList
-// takes some off and puts them back): a name once kept changes only by YouTube's answer. A channel without one gets
-// theSiegs/aislist-channel-ids' (the same lists with names, until 2027-01-17) where there is no key or nothing was
-// kept, and with a key YouTube's Data API is asked (channels.list: 50 channels a request, each one unit of its 10,000
-// a day) for it and for a seventh of all each day (RECHECK; the days without a build are caught up at the next one: a
-// channel renamed is found within a week). The key
-// comes in the environment (YT_API_KEY) and is sent in a header, never in an address.
+// takes some off and puts them back): a name once kept changes only by YouTube's answer. YouTube is asked by each
+// channel's public feed (youtube.com/feeds/videos.xml?channel_id=…: no key, no account; its name the feed's author;
+// 404: no such channel), one request a channel, AT_ONCE at a time, at most --budget channels a build, for each
+// channel without a name and for a sixtieth of all each day (RECHECK; the days without a build are
+// caught up at the next ones: a channel renamed is found within about two months). The first build, with nothing
+// kept, takes theSiegs/aislist-channel-ids' names first (the same lists with names, until 2027-01-17).
+// (On the TV, Home's tiles carry no channel id, the other screens' mostly do: so the names.)
 //
 // node build.mjs --out <dir> [--previous <the published aislist.json>] [--names <the published names.tsv>]
 //   [--from <dir>] [--min-block <n>] [--built <unix seconds>] [--budget <requests>]
@@ -26,8 +27,9 @@
 // Exit 1, writing nothing: a failed download; a list that is not channel ids or does not end with a line's end (cut
 // short); fewer blocklist channels than --min-block (10,000) or than half the list published before; names.tsv
 // holding fewer names than the list published before said it had (it never shrinks); or no channel with a name.
-// Exit 3 with the list written: YouTube's API refused the key (the list goes out with the names it has; the run is to
-// fail after it, so it is mailed).
+// Exit 3 with the list written: YouTube refused the feeds (HTTP 403 or the like) or answered with something else, for
+// FAILS_MOST channels in a row (the list goes out with the names it has; the run is to fail after it, so it is
+// mailed).
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -42,13 +44,21 @@ const SIEGS = 'https://raw.githubusercontent.com/theSiegs/aislist-channel-ids/ma
 const SIEGS_FILES = ['aislist_warnlist_channels.tsv', 'aislist_blocklist_channels.tsv'];
 /** theSiegs' lists end on 2027-01-17: never asked after (unix seconds); their names are all kept by then */
 const SIEGS_UNTIL = Date.UTC(2027, 0, 18) / 1000;
-const API = 'https://www.googleapis.com/youtube/v3/channels';
-/** Channels a request to the API (its most) */
-const BATCH = 50;
-/** Requests to the API at a time */
+/** A channel's public feed, its id after it */
+const FEED = 'https://www.youtube.com/feeds/videos.xml?channel_id=';
+/** Requests to YouTube at a time */
 const AT_ONCE = 4;
-/** Each channel's name is asked anew every this many days (a seventh of them a day) */
-const RECHECK = 7;
+/** Each channel's name is asked anew every this many days (a sixtieth of them a day: ~1,500 of ~89,000, within the
+ * budget with room for new channels and the lists' growth) */
+export const RECHECK = 60;
+/** Channels whose feed failed in a row (no answer, a server's error, a refusal, not a feed) that stop a build's asking:
+ * one channel's failing is that channel's, skipped (asked again by the next build), this many in a row YouTube's */
+const FAILS_MOST = 8;
+/** Named channels answered at least this many in a build before "not there" for most of them is taken as YouTube's
+ * trouble */
+const LOST_SURE = 20;
+/** XML's named escapes */
+const XML_NAMED = { amp: '&', lt: '<', gt: '>', quot: '"', apos: '\'' };
 const CREDIT = 'AiSList (https://github.com/Override92/AiSList) by the AiSList contributors, CC BY-NC 4.0; '
     + 'each channel\'s name as YouTube gives it, the first ones via theSiegs/aislist-channel-ids; converted to hashes';
 const LICENSE_URL = 'https://creativecommons.org/licenses/by-nc/4.0/';
@@ -122,61 +132,83 @@ export function cleanName(title) {
     return String(title || '').replace(SPACE, ' ').trim();
 }
 
-/** One request to the API for up to BATCH channels, asked once more where it got no answer or its server's error:
- * { names: Map id → name } of those YouTube has, or { stopped }: 'quota' (the day's units spent), 'refused: …' (the
- * key or the request: needs a look), 'failed: …' (the next build asks again) */
-async function askBatch(batch, key, get) {
-    const url = `${API}?part=snippet&fields=${encodeURIComponent('items(id,snippet(title))')}&maxResults=${BATCH}`
-        + `&id=${batch.join(',')}`;
-    const once = async () => {
-        let res;
-        try {
-            res = await get(url, {
-                headers: { 'X-Goog-Api-Key': key, Accept: 'application/json' }, signal: AbortSignal.timeout(30000)
-            });
-            if (res.ok) {
-                const items = (await res.json()).items || [];
-                return { names: new Map(items.map((item) => [item.id, cleanName(item.snippet && item.snippet.title)])) };
-            }
-        } catch (e) {
-            return { stopped: `failed: ${e.message}`, again: true };
+/** XML's escapes in a feed's text undone (&amp; &lt; &gt; &quot; &apos; and numbered ones; a number no character has
+ * kept as it is) */
+export function unescapeXml(text) {
+    return text.replace(/&(#x[0-9a-f]+|#\d+|amp|lt|gt|quot|apos);/gi, (whole, e) => {
+        if (e[0] !== '#') {
+            return XML_NAMED[e.toLowerCase()];
         }
-        const error = await res.json().then((j) => (j && j.error) || {}, () => ({}));
-        const reason = (error.errors && error.errors[0] && error.errors[0].reason) || error.status || '';
-        if (/quotaExceeded|dailyLimitExceeded|rateLimitExceeded/i.test(reason)) {
-            return { stopped: 'quota' };
-        }
-        return { stopped: `${res.status < 500 ? 'refused' : 'failed'}: HTTP ${res.status} ${reason}`.trimEnd(), again: res.status >= 500 };
-    };
-    const r = await once();
-    return r.again ? once() : r;
+        const n = e[1].toLowerCase() === 'x' ? parseInt(e.slice(2), 16) : Number(e.slice(1));
+        return n > 0 && n <= 0x10ffff && (n < 0xd800 || n > 0xdfff) ? String.fromCodePoint(n) : whole;
+    });
 }
 
-/** The names of channels (ids, in the order given) asked of YouTube's Data API with key, at most budget requests,
- * AT_ONCE at a time: { found: Map id → name ('' where YouTube answered without it: no such channel), asked: requests
- * answered, stopped: why it stopped before all were asked, '' where it did not (the budget may still have) }. get is
- * fetch (tests give their own) */
-export async function askNames(ids, key, get = fetch, budget = Infinity) {
-    const found = new Map();
-    let asked = 0;
-    let stopped = '';
-    let next = 0;
-    const one = async () => {
-        while (!stopped && next * BATCH < ids.length && next < budget) {
-            const batch = ids.slice(next * BATCH, ++next * BATCH);
-            const r = await askBatch(batch, key, get);
-            if (r.stopped) {
-                stopped = stopped || r.stopped;
-                return;
+/** One channel's name from its public feed, asked once more where it got no answer or its server's error (unless the
+ * build stopped meanwhile: stopped()): { name } ('' for HTTP 404: YouTube has no such channel; also for a feed naming
+ * none), { fail } (this channel skipped): 'failed: …' (no answer, a server's error), 'refused: HTTP …', 'changed: not
+ * a feed' (an answer of another kind: a page, another format), or {} for HTTP 429, the build stopped by it (stop: at
+ * once, so that no request of the others' goes out after it) */
+async function askName(id, get, stop, stopped) {
+    const once = async () => {
+        let res;
+        let text;
+        try {
+            res = await get(FEED + id, { signal: AbortSignal.timeout(15000) });
+            // (read whole, also a refusal's: its connection kept for the next)
+            text = await res.text();
+        } catch (e) {
+            return { fail: `failed: ${e.message}`, again: true };
+        }
+        if (res.ok) {
+            if (!/<feed[\s>]/.test(text)) {
+                return { fail: 'changed: not a feed' };
             }
-            asked++;
-            for (const id of batch) {
-                found.set(id, r.names.get(id) || '');
+            const m = /<author>\s*<name>([^<]*)<\/name>/.exec(text);
+            return { name: m ? cleanName(unescapeXml(m[1])) : '' };
+        }
+        if (res.status === 404) {
+            return { name: '' };
+        }
+        if (res.status === 429) {
+            stop('too many: HTTP 429');
+            return {};
+        }
+        return { fail: `${res.status < 500 ? 'refused' : 'failed'}: HTTP ${res.status}`, again: res.status >= 500 };
+    };
+    const r = await once();
+    return r.again && !stopped() ? once() : r;
+}
+
+/** The names of channels (ids, in the order given) asked of YouTube by their feeds, at most budget channels, AT_ONCE
+ * at a time: { found: Map id → name ('' where YouTube has no such channel; a channel whose feed failed not in it),
+ * stopped: why it stopped before all were asked, '' where it did not (the budget may still have; a refusal or a
+ * change named over the rest, being what needs a look) }. get is fetch (tests give their own) */
+export async function askNames(ids, get = fetch, budget = Infinity) {
+    const found = new Map();
+    let stopped = '';
+    let fails = 0;
+    let next = 0;
+    const stop = (why) => {
+        stopped = !stopped || /^(refused|changed)/.test(why) ? why : stopped;
+    };
+    const isStopped = () => stopped !== '';
+    const one = async () => {
+        while (!stopped && next < ids.length && next < budget) {
+            const id = ids[next++];
+            const r = await askName(id, get, stop, isStopped);
+            if (r.fail) {
+                if (++fails >= FAILS_MOST) {
+                    stop(r.fail);
+                }
+            } else if (r.name !== undefined) {
+                fails = 0;
+                found.set(id, r.name);
             }
         }
     };
     await Promise.all(Array.from({ length: AT_ONCE }, one));
-    return { found, asked, stopped };
+    return { found, stopped };
 }
 
 /** Hashes sorted ascending, duplicates and those in `minus` (a sorted array) removed */
@@ -303,7 +335,7 @@ async function siegsNames(from, get) {
 }
 
 function args(argv) {
-    const o = { minBlock: 10000, budget: 2000 };
+    const o = { minBlock: 10000, budget: 3000 };
     for (let i = 0; i < argv.length; i++) {
         const k = argv[i];
         const v = argv[++i];
@@ -334,11 +366,10 @@ function args(argv) {
     return o;
 }
 
-/** deps (tests): get in fetch's place, key in the environment's YT_API_KEY's */
+/** deps (tests): get in fetch's place */
 export async function main(argv, deps = {}) {
     const o = args(argv);
     const get = deps.get || fetch;
-    const key = deps.key ?? process.env.YT_API_KEY ?? '';
     const t0 = Date.now();
     const prevText = readIfThere(o.previous);
     const prev = prevText ? JSON.parse(prevText) : null;
@@ -365,8 +396,8 @@ export async function main(argv, deps = {}) {
     const all = [...new Set([...block.ids, ...warn.ids])];
     const built = o.built ?? Math.floor(Date.now() / 1000);
 
-    // The names: those kept (every channel ever named); theSiegs' for a channel without one where there is no key or
-    // nothing was kept (up to SIEGS_UNTIL); YouTube's for those still without one and for the day's seventh
+    // The names: those kept (every channel ever named); theSiegs' for the first build, nothing kept (up to
+    // SIEGS_UNTIL); YouTube's for those still without one and for the day's sixtieth
     const keptText = readIfThere(o.names);
     const kept = new Map(keptText ? parseTsv(keptText).entries.map((e) => [e.id, e.name]) : []);
     // (names.tsv never shrinks: one holding fewer names than the list before said is lost or broken)
@@ -375,7 +406,7 @@ export async function main(argv, deps = {}) {
     }
     const names = new Map(kept);
     const unnamed = all.filter((id) => !names.has(id));
-    const siegs = unnamed.length && (!key || !kept.size) && built < SIEGS_UNTIL ? await siegsNames(o.from, get) : null;
+    const siegs = unnamed.length && !kept.size && built < SIEGS_UNTIL ? await siegsNames(o.from, get) : null;
     if (siegs) {
         for (const id of unnamed) {
             if (siegs.has(id)) {
@@ -384,35 +415,49 @@ export async function main(argv, deps = {}) {
         }
     }
     const today = Math.floor(built / 86400);
-    // (the last day whose seventh was asked, every day's before it too; one past today is not to be trusted)
-    let checked = Number.isInteger(prev?.checked) && prev.checked <= today ? prev.checked : 0;
-    let api = null;
-    let ask = [];
-    if (key) {
-        // The channels without a name first, then the sevenths of the days since checked, the oldest first (seven at
-        // most: all of them): where the budget or the quota stops a build, checked moves on by the days whose seventh
-        // was all answered, and the next one goes on from there
-        const days = [];
-        for (let day = checked + 1; day <= Math.min(today, checked + RECHECK); day++) {
-            days.push(day);
+    // (the last day whose sixtieth was asked, every day's before it too. None yet, or one past today, which is not to
+    // be trusted: yesterday, the names being fresh (theSiegs' or kept), today's sixtieth asked and the round begun.
+    // One further back than RECHECK days: RECHECK days back, the sixtieths being all due either way, so a long gap is
+    // caught up within the budget, and not one old day at a time)
+    const was = prev?.checked;
+    let checked = Number.isInteger(was) && was > 0 && was <= today ? Math.max(was, today - RECHECK) : today - 1;
+    // The channels without a name first, then the sixtieths of the days since checked, the oldest first: where the
+    // budget or YouTube stops a build, checked moves on by the days whose sixtieth was all answered, and the next one
+    // goes on from there
+    const sixtieths = Array.from({ length: RECHECK }, () => []);
+    for (const id of all) {
+        if (names.has(id)) {
+            sixtieths[hash(id) % RECHECK].push(id);
         }
-        const sevenths = days.map((day) => all.filter((id) => names.has(id) && hash(id) % RECHECK === day % RECHECK));
-        ask = all.filter((id) => !names.has(id)).concat(...sevenths);
-        api = await askNames(ask, key, get, o.budget);
-        // (a channel YouTube no longer has keeps the name it had)
-        for (const [id, name] of api.found) {
-            if (name || !names.has(id)) {
-                names.set(id, name);
+    }
+    const days = [];
+    for (let day = checked + 1; day <= today; day++) {
+        days.push(day);
+    }
+    const parts = days.map((day) => sixtieths[day % RECHECK]);
+    const ask = all.filter((id) => !names.has(id)).concat(...parts);
+    const yt = await askNames(ask, get, o.budget);
+    // (YouTube saying most channels it had named are not there is YouTube's trouble: none of its "not there" taken this
+    // build, the channels asked again by the next)
+    const known = parts.flat().filter((id) => names.get(id) && yt.found.has(id));
+    const lost = known.filter((id) => !yt.found.get(id)).length;
+    const doubt = known.length >= LOST_SURE && lost * 2 > known.length;
+    if (doubt) {
+        for (const [id, name] of yt.found) {
+            if (!name) {
+                yt.found.delete(id);
             }
         }
-        let i = 0;
-        while (i < days.length && sevenths[i].every((id) => api.found.has(id))) {
-            checked = days[i++];
+    }
+    // (a channel YouTube no longer has keeps the name it had)
+    for (const [id, name] of yt.found) {
+        if (name || !names.has(id)) {
+            names.set(id, name);
         }
-        // (a week late and all seven asked: every channel is, to today)
-        if (i === days.length) {
-            checked = today;
-        }
+    }
+    let i = 0;
+    while (i < days.length && parts[i].every((id) => yt.found.has(id))) {
+        checked = days[i++];
     }
     const named = all.filter((id) => names.get(id)).length;
     if (!named) {
@@ -440,21 +485,23 @@ export async function main(argv, deps = {}) {
     fs.writeFileSync(path.join(o.out, 'LICENSE-DATA.md'), license);
     fs.writeFileSync(path.join(o.out, 'names.tsv'), namesText);
     const odd = oddities(blockEntries);
-    const answers = api ? [...api.found.values()] : [];
+    const answers = [...yt.found.values()];
     console.log(`source ${source}`);
     console.log(`block: ${a.blockIds.length} ids, ${a.blockNames.length} names, ${block.bad} bad lines skipped`);
     console.log(`warn: ${a.warnIds.length} ids, ${a.warnNames.length} names, ${warn.bad} bad lines skipped, `
         + `${a.both} on the blocklist too`);
     console.log(`names: ${named} of ${all.length} channels; ${kept.size} kept before, ${names.size} kept now`
         + (siegs ? `; theSiegs' read (${unnamed.filter((id) => siegs.has(id)).length} taken)` : '')
-        + (api ? `; YouTube asked ${api.asked} times: ${answers.filter(Boolean).length} named, ${answers.filter((n) => !n).length} `
-            + `not there, ${ask.length - api.found.size} not asked${api.stopped ? ` (${api.stopped})` : ''}` : '; no key: YouTube not asked'));
+        + `; YouTube asked: ${answers.filter(Boolean).length} named, ${answers.filter((n) => !n).length} not there, `
+        + `${ask.length - yt.found.size} not asked or failed${yt.stopped ? ` (${yt.stopped})` : ''}`
+        + (doubt ? `; "not there" for ${lost} of ${known.length} named channels: none taken` : ''));
     console.log(`blocklist names: ${odd.names} distinct, ${odd.shared} shared by several channels (${odd.channels} `
         + `channels), ${odd.clashes} hash clashes`);
     console.log(`aislist.bin ${bin.length} bytes (gzip ${zlib.gzipSync(bin, { level: 9 }).length}), aislist.json `
         + `${JSON.stringify(json).length + 1} bytes, names.tsv ${Buffer.byteLength(namesText)} bytes, ${Date.now() - t0} ms`);
-    if (api && api.stopped.startsWith('refused')) {
-        console.error(`aislist: YouTube's API refused (${api.stopped.slice(9)}): the list is written with the names it had`);
+    if (/^(refused|changed)/.test(yt.stopped)) {
+        console.error(`aislist: YouTube's feeds ${yt.stopped}, ${FAILS_MOST} channels in a row: the list is written with `
+            + 'the names it had');
         return 3;
     }
     return 0;

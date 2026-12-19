@@ -3,8 +3,8 @@
 // theSiegs' names (an empty name, names trimmed and otherwise kept); a name cleaned as theSiegs' lists cleaned it; the
 // lists' version as the trigger makes it; the file's header, counts, sorted unique arrays and size, a channel on both
 // lists kept on the blocklist only; names.tsv kept from one build to the next (every channel ever named, a kept name
-// over theSiegs'); YouTube's Data API asked for the channels without a name and for the day's seventh, 50 a request,
-// its key in a header, its quota and its refusal; pack and unpack round-tripping; a published aislist.json of the
+// over theSiegs'); YouTube asked by each channel's public feed (no key) for the channels without a name and for the
+// day's sixtieth, a feed read only up to its channel's name, 429 and a refusal; pack and unpack round-tripping; a published aislist.json of the
 // same lists leaving everything as it is; and the checks that abort without writing (a list cut short or halved, a
 // names.tsv shorter than the last, no names). No request leaves this machine.
 import { test } from 'node:test';
@@ -14,15 +14,15 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { askNames, blobSha, cleanName, hash, main, pack, parseIds, parseTsv, sourceOf, unpack } from '../build.mjs';
+import { askNames, blobSha, cleanName, hash, main, pack, parseIds, parseTsv, RECHECK, sourceOf, unescapeXml, unpack } from '../build.mjs';
 
 const BUILD = fileURLToPath(new URL('../build.mjs', import.meta.url));
 const FIXTURES = fileURLToPath(new URL('./fixtures/', import.meta.url));
 const BLOCK_FILE = path.join(FIXTURES, 'aislist_blocklist_channelids.txt');
 const WARN_FILE = path.join(FIXTURES, 'aislist_warnlist_channelids.txt');
 const SOURCE = sourceOf(fs.readFileSync(BLOCK_FILE), fs.readFileSync(WARN_FILE));
-// (its day's seventh, hash(id) % 7 === 5: UCeee… and UCggg…)
-const BUILT = 1796700000;
+// (its day's sixtieth, hash(id) % 60 === 21: UCbbb…, UCddd… and UC-_-…)
+const BUILT = 1795521600;
 const TODAY = Math.floor(BUILT / 86400);
 const ID = (c) => 'UC' + c.repeat(22);
 const A = ID('a'), B = ID('b'), C = ID('c'), D = ID('d'), E = ID('e'), BOTH = 'UC-_-_-_-_-_-_-_-_-_-_-_', I = ID('i');
@@ -31,29 +31,39 @@ const F = ID('f'), G = ID('g'), H = ID('h');
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'aislist-'));
 const sorted = (a) => a.every((v, i) => i === 0 || a[i - 1] < v);
 const hashes = (...s) => s.map(hash).sort((a, b) => a - b);
-const reply = (status, body) => ({
-    ok: status < 300, status, json: async () => body, text: async () => JSON.stringify(body),
-    arrayBuffer: async () => Buffer.from(JSON.stringify(body))
-});
+/** An answer of YouTube's without a feed in it (404's page, an error's) */
+const reply = (status) => new Response(status === 404 ? '<html>not found</html>' : '', { status });
 /** A fetch for what no test may ask */
 const refuse = async (url) => {
     throw new Error('not to be asked: ' + url);
 };
-/** YouTube's Data API as a fetch: channels (id → name; absent: no such channel); fail: answers given first, one a
- * request; every request noted (its ids, address and key). other: the fetch for every other address */
-function youtube(channels, fail = [], other = refuse) {
+const escaped = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/'/g, '&apos;');
+/** A channel's feed as YouTube gives it (its name in its title and its author, escaped) */
+const feed = (name) => new Response('<?xml version="1.0" encoding="UTF-8"?>\n<feed xmlns="http://www.w3.org/2005/Atom">'
+    + `<title>${escaped(name)}</title><author>\n   <name>${escaped(name)}</name>\n   <uri>https://www.youtube.com/channel/x</uri>\n  </author>`
+    + '<entry></entry></feed>', { status: 200 });
+/** fail's answers: a status, an Error thrown, or an answer */
+const answer = (f) => {
+    if (f instanceof Error) {
+        throw f;
+    }
+    return typeof f === 'number' ? reply(f) : f;
+};
+/** YouTube's channel feeds as a fetch: channels (id → name, or a status it always answers; absent: no such channel,
+ * 404); fail: answers given first, one a request (answer); every channel asked noted */
+function youtube(channels, fail = []) {
     const asked = [];
-    const get = async (url, init = {}) => {
-        if (!url.startsWith('https://www.googleapis.com/youtube/v3/channels?')) {
-            return other(url, init);
+    const get = async (url) => {
+        if (!url.startsWith('https://www.youtube.com/feeds/videos.xml?channel_id=')) {
+            return refuse(url);
         }
-        const ids = new URL(url).searchParams.get('id').split(',');
-        asked.push({ ids, url, key: init.headers['X-Goog-Api-Key'] });
-        const f = fail.shift();
-        if (f instanceof Error) {
-            throw f;
+        const id = new URL(url).searchParams.get('channel_id');
+        asked.push(id);
+        if (fail.length) {
+            return answer(fail.shift());
         }
-        return f || reply(200, { items: ids.filter((id) => id in channels).map((id) => ({ id, snippet: { title: channels[id] } })) });
+        const c = channels[id];
+        return c === undefined ? reply(404) : typeof c === 'number' ? reply(c) : feed(c);
     };
     return { get, asked };
 }
@@ -127,9 +137,9 @@ test('a name cleaned as theSiegs\' lists cleaned it (Python\'s whitespace); the 
     assert.equal(SOURCE, git(BLOCK_FILE).slice(0, 12) + '.' + git(WARN_FILE).slice(0, 12));
 });
 
-test('the file built from the fixtures without a key: AiSList\'s ids, theSiegs\' names', async () => {
+test('the first build from the fixtures (nothing kept, YouTube not answering): AiSList\'s ids, theSiegs\' names', async () => {
     const out = tmp();
-    const { code } = await run(args(out), { key: '', get: refuse });
+    const { code } = await run(args(out), { get: refuse });
     assert.equal(code, 0);
     const bin = fs.readFileSync(path.join(out, 'aislist.bin'));
     assert.equal(bin.toString('latin1', 0, 4), 'AISL');
@@ -149,7 +159,8 @@ test('the file built from the fixtures without a key: AiSList\'s ids, theSiegs\'
     }
     assert.deepEqual(Object.keys(json), ['format', 'built', 'source', 'block', 'warn', 'named', 'names', 'checked', 'bytes', 'credit']);
     assert.deepEqual([json.format, json.built, json.source, json.block, json.warn, json.named, json.names, json.checked, json.bytes],
-        [1, BUILT, SOURCE, 7, 3, 8, 8, 0, bin.length]);
+        [1, BUILT, SOURCE, 7, 3, 8, 8, TODAY - 1, bin.length]);
+    // (checked: none before, yesterday; today's sixtieth not answered)
     assert.match(json.credit, /CC BY-NC 4\.0/);
     assert.match(json.credit, /theSiegs/);
     // (D: its name empty at theSiegs; I: not there)
@@ -160,147 +171,203 @@ test('the file built from the fixtures without a key: AiSList\'s ids, theSiegs\'
     assert.match(license, /names and ids hashed/);
 });
 
-test('with a key: YouTube asked for the channels without a name and the day\'s seventh, the key in a header; its names taken, cleaned', async () => {
+test('YouTube asked by the channels\' feeds for the channels without a name and the day\'s sixtieth, no key; its names taken, unescaped, cleaned', async () => {
     const out = tmp();
-    const api = youtube({ [I]: '  New   AI ', [E]: 'Chloe\'s new kitchen', [G]: 'AI Stories' });
+    const api = youtube({ [I]: '  New   AI ', [B]: 'Café & co ☕', [BOTH]: 'Both <Lists>' });
     const yesterday = previous({ format: 1, source: 'older', checked: TODAY - 1 });
-    const { code } = await run(args(out, '--previous', yesterday), { key: 'secret', get: api.get });
+    const { code } = await run(args(out, '--previous', yesterday), { get: api.get });
     assert.equal(code, 0);
-    assert.equal(api.asked.length, 1);
-    assert.deepEqual(api.asked[0].ids.sort(), [D, I, E, G].sort());
-    assert.equal(api.asked[0].key, 'secret');
-    assert.ok(!api.asked[0].url.includes('secret'), 'no key in the address');
+    // (D and I: no name; B and BOTH: the day's sixtieth)
+    assert.deepEqual([...api.asked].sort(), [D, I, B, BOTH].sort());
     const { f, json, names } = read(out);
-    assert.deepEqual([...f.blockNames], hashes('AI Stories', 'Café ☕', 'Chloe\'s new kitchen', 'Both Lists', 'New AI'));
+    assert.deepEqual([...f.blockNames], hashes('AI Stories', 'Café & co ☕', 'Chloe\'s kitchen 💖', 'Both <Lists>', 'New AI'));
     assert.equal(names.get(I), 'New AI');
-    // (D: YouTube has no such channel: kept without a name, asked again only in its seventh)
+    // (D: YouTube has no such channel: kept without a name, asked again only in its sixtieth)
     assert.equal(names.get(D), '');
     assert.ok(names.has(D));
     assert.equal(json.named, 9);
     assert.equal(json.checked, TODAY);
 });
 
-test('with a key, the sevenths of days without a build caught up (at most all seven): the first build asks all', async () => {
+test('the sixtieths of days without a build caught up (at most all sixty); the first build, or one after a build that asked none, asks today\'s', async () => {
     // (D and I: no name in theSiegs' either: asked whatever the day)
     const listed = [A, B, C, D, E, BOTH, I, F, G, H];
-    for (const [since, days] of [[TODAY - 3, 3], [TODAY - 9, 7], [null, 7]]) {
+    for (const [since, days] of [[TODAY - 3, 3], [TODAY - 70, RECHECK], [null, 1], [0, 1]]) {
         const api = youtube({});
         const prev = since === null ? [] : ['--previous', previous({ format: 1, source: 'older', checked: since })];
-        assert.equal((await run(args(tmp(), ...prev), { key: 'k', get: api.get })).code, 0);
-        const due = new Set(Array.from({ length: days }, (_, i) => (TODAY - i) % 7));
-        assert.deepEqual(api.asked.flatMap((a) => a.ids).sort(), listed.filter((id) => id === D || id === I || due.has(hash(id) % 7)).sort(), `checked ${since}`);
+        assert.equal((await run(args(tmp(), ...prev), { get: api.get })).code, 0);
+        const due = new Set(Array.from({ length: days }, (_, i) => (TODAY - i) % RECHECK));
+        assert.deepEqual([...api.asked].sort(), listed.filter((id) => id === D || id === I || due.has(hash(id) % RECHECK)).sort(), `checked ${since}`);
     }
 });
 
-test('a build stopped by its budget: the days whose seventh was all answered count as asked, the next build goes on with the day after; a checked day past today not trusted', async () => {
+test('a build stopped by its budget: the days whose sixtieth was all answered count as asked, the next build goes on with the day after; a checked day past today not trusted, one long past taken as RECHECK days back', async () => {
     const dir = tmp();
     const ids = Array.from({ length: 400 }, (_, i) => 'UC' + String(i).padStart(22, '0'));
     fs.writeFileSync(path.join(dir, 'aislist_blocklist_channelids.txt'), ids.join('\n') + '\n');
     fs.copyFileSync(WARN_FILE, path.join(dir, 'aislist_warnlist_channelids.txt'));
     const kept = namesFile(ids.map((id) => [id, 'n' + id]));
+    const named = Object.fromEntries(ids.map((id) => [id, 'n' + id]));
     const build = async (checked, budget) => {
-        const api = youtube({});
+        const api = youtube(named);
         const out = tmp();
         const prev = previous({ format: 1, source: 'older', checked });
         assert.equal((await run(['--from', dir, '--out', out, '--min-block', '1', '--built', String(BUILT), '--names', kept, '--previous', prev, '--budget', String(budget)],
-            { key: 'k', get: api.get })).code, 0);
-        return { asked: api.asked.flatMap((a) => a.ids), checked: read(out).json.checked };
+            { get: api.get })).code, 0);
+        return { asked: api.asked, checked: read(out).json.checked };
     };
-    // (a week late, the warnlist's channels without a name asked first: 3 of them)
+    // (ten days late, the warnlist's channels without a name asked first)
     const unnamed = parseIds(fs.readFileSync(WARN_FILE, 'utf8')).ids.filter((id) => !ids.includes(id));
-    // (the days from the one after checked, the oldest first, seven at most)
-    const days = Array.from({ length: 7 }, (_, i) => TODAY - 9 + i);
-    const seventh = (day) => ids.filter((id) => hash(id) % 7 === day % 7);
-    let r = await build(TODAY - 10, 3);
-    assert.equal(r.asked.length, 150);
-    assert.equal(new Set(r.asked).size, 150, 'none asked twice');
+    // (the days from the one after checked, the oldest first, sixty at most)
+    const days = Array.from({ length: 10 }, (_, i) => TODAY - 9 + i);
+    const part = (day) => ids.filter((id) => hash(id) % RECHECK === day % RECHECK);
+    let r = await build(TODAY - 10, 60);
+    assert.equal(r.asked.length, 60);
+    assert.equal(new Set(r.asked).size, 60, 'none asked twice');
     assert.deepEqual(r.asked.slice(0, unnamed.length).sort(), unnamed.sort());
     let done = 0;
-    let room = 150 - unnamed.length;
-    while (done < 7 && seventh(days[done]).length <= room) {
-        room -= seventh(days[done++]).length;
+    let room = 60 - unnamed.length;
+    while (done < 10 && part(days[done]).length <= room) {
+        room -= part(days[done++]).length;
     }
-    assert.ok(done >= 1 && done < 7, 'the budget ends inside the week');
+    assert.ok(done >= 1 && done < 10, 'the budget ends inside the ten days');
     assert.equal(r.checked, days[done - 1]);
-    r = await build(r.checked, 100);
-    assert.deepEqual(r.asked.slice(unnamed.length, unnamed.length + seventh(days[done]).length), seventh(days[done]), 'on with the day after');
+    r = await build(r.checked, 1000);
+    assert.deepEqual(r.asked.slice(unnamed.length, unnamed.length + part(days[done]).length), part(days[done]), 'on with the day after');
     assert.equal(r.checked, TODAY);
-    r = await build(TODAY + 3, 100);
-    assert.equal(r.asked.length, unnamed.length + ids.length, 'a checked day past today: all asked');
+    r = await build(TODAY + 3, 1000);
+    assert.deepEqual(r.asked.slice(unnamed.length), part(TODAY), 'a checked day past today: as yesterday');
+    // (a year without a build: on from RECHECK days back, its days counted as they are answered)
+    r = await build(TODAY - 365, 20);
+    assert.deepEqual(r.asked.slice(unnamed.length, unnamed.length + part(TODAY - RECHECK + 1).length), part(TODAY - RECHECK + 1));
+    assert.ok(r.checked > TODAY - RECHECK && r.checked < TODAY, `checked ${TODAY - r.checked} days back`);
 });
 
-test('names kept from the build before: kept over theSiegs\', also those of channels no longer listed; theSiegs\' read only for a channel without one; the seventh asked once a day', async () => {
+test('names kept from the build before: kept over theSiegs\', also those of channels no longer listed; theSiegs\' read only by the first build; the sixtieth asked once a day', async () => {
     const kept = namesFile([[A, 'Renamed AI'], [B, 'Café ☕'], [C, 'AI Stories'], [D, ''], [E, 'Chloe'], [BOTH, 'Both Lists'],
         [F, 'Maybe AI'], [G, 'AI Stories'], [H, 'École IA'], [ID('z'), 'Gone']]);
     const out = tmp();
-    // (E, in the day's seventh, no longer had by YouTube: it keeps the name it had)
-    let api = youtube({ [I]: 'New AI', [G]: 'AI Stories' });
+    // (BOTH, in the day's sixtieth, no longer had by YouTube: it keeps the name it had)
+    let api = youtube({ [I]: 'New AI', [B]: 'Café ☕☕' });
     const yesterday = previous({ format: 1, source: 'older', checked: TODAY - 1 });
-    let ran = await run(args(out, '--names', kept, '--previous', yesterday), { key: 'k', get: api.get });
+    let ran = await run(args(out, '--names', kept, '--previous', yesterday), { get: api.get });
     assert.equal(ran.code, 0);
-    assert.ok(!ran.lines.some((l) => /theSiegs/.test(l)), 'theSiegs\' not read: a key and names kept');
+    assert.ok(!ran.lines.some((l) => /theSiegs/.test(l)), 'theSiegs\' not read: names kept');
     let r = read(out);
     assert.equal(r.names.get(A), 'Renamed AI');
-    assert.equal(r.names.get(E), 'Chloe');
+    assert.equal(r.names.get(B), 'Café ☕☕');
+    assert.equal(r.names.get(BOTH), 'Both Lists');
     assert.equal(r.names.get(ID('z')), 'Gone');
     assert.equal(r.json.names, 11);
-    assert.deepEqual(api.asked.flatMap((a) => a.ids).sort(), [I, E, G].sort());
+    assert.deepEqual([...api.asked].sort(), [I, B, D, BOTH].sort());
     assert.equal(r.json.checked, TODAY);
-    // The day's quota spent before all was asked: the day is not taken as checked (its seventh is asked by the next build)
+    // YouTube saying too many before all was asked: the day is not taken as checked (its sixtieth is asked by the next build)
     const cut = tmp();
-    assert.equal((await run(args(cut, '--names', kept, '--previous', yesterday), { key: 'k', get: youtube({}, [reply(403, { error: { errors: [{ reason: 'quotaExceeded' }] } })]).get })).code, 0);
+    // (all four asked at once answered so)
+    assert.equal((await run(args(cut, '--names', kept, '--previous', yesterday), { get: youtube({}, [429, 429, 429, 429]).get })).code, 0);
     r = read(cut);
     assert.equal(r.json.checked, TODAY - 1);
     assert.ok(!r.names.has(I));
     // The same day again (the published list says it was checked today): only a channel without a name
     api = youtube({});
     const prev = previous({ format: 1, source: 'older', names: 10, checked: TODAY });
-    assert.equal((await run(args(tmp(), '--names', kept, '--previous', prev), { key: 'k', get: api.get })).code, 0);
-    assert.deepEqual(api.asked.flatMap((a) => a.ids), [I]);
-    // Without a key: theSiegs' for the channel without a name (I: none there either), a kept name kept
-    const nokey = tmp();
-    ran = await run(args(nokey, '--names', kept), { key: '', get: refuse });
+    assert.equal((await run(args(tmp(), '--names', kept, '--previous', prev), { get: api.get })).code, 0);
+    assert.deepEqual(api.asked, [I]);
+    // YouTube not answering: the kept names kept, theSiegs' not read (nothing kept is the first build's alone)
+    ran = await run(args(tmp(), '--names', kept), { get: refuse });
     assert.equal(ran.code, 0);
-    assert.ok(ran.lines.some((l) => /theSiegs' read \(0 taken\)/.test(l)));
-    r = read(nokey);
-    assert.equal(r.names.get(A), 'Renamed AI');
-    // Every listed channel named: theSiegs' not read
-    const all = namesFile([[A, 'Renamed AI'], [B, 'Café ☕'], [C, 'AI Stories'], [D, ''], [E, 'Chloe'], [BOTH, 'Both Lists'], [I, 'New AI'],
-        [F, 'Maybe AI'], [G, 'AI Stories'], [H, 'École IA']]);
-    ran = await run(args(tmp(), '--names', all), { key: '', get: refuse });
     assert.ok(!ran.lines.some((l) => /theSiegs/.test(l)));
+    // (I and the day's sixtieth: B, D, BOTH; each asked twice, failing, skipped)
+    assert.ok(ran.lines.some((l) => /YouTube asked: 0 named, 0 not there, 4 not asked or failed$/.test(l)));
 });
 
-test('askNames: 50 channels a request, within its budget; the day\'s quota ends it, a refusal says why, a server\'s error or no answer asked once more', async () => {
-    const ids = Array.from({ length: 260 }, (_, i) => 'UC' + String(i).padStart(22, '0'));
-    const have = Object.fromEntries(ids.filter((_, i) => i % 10).map((id) => [id, 'name ' + id]));
+test('askNames: one request a channel, within its budget; a feed\'s name unescaped and cleaned, 404 no such channel; 429 ends it', async () => {
+    const ids = Array.from({ length: 26 }, (_, i) => 'UC' + String(i).padStart(22, '0'));
+    const have = Object.fromEntries(ids.filter((_, i) => i % 10).map((id) => [id, ' name &  <' + id + '> \'s ']));
     let api = youtube(have);
-    let r = await askNames(ids, 'k', api.get);
-    assert.equal(api.asked.length, 6);
-    assert.ok(api.asked.every((a) => a.ids.length <= 50));
-    assert.deepEqual(api.asked.flatMap((a) => a.ids).sort(), [...ids].sort());
+    let r = await askNames(ids, api.get);
+    assert.deepEqual([...api.asked].sort(), [...ids].sort());
     const answers = [...r.found.values()];
-    assert.deepEqual([r.found.size, answers.filter(Boolean).length, answers.filter((n) => !n).length, r.asked, r.stopped], [260, 234, 26, 6, '']);
-    assert.equal(r.found.get(ids[1]), 'name ' + ids[1]);
+    assert.deepEqual([r.found.size, answers.filter(Boolean).length, answers.filter((n) => !n).length, r.stopped], [26, 23, 3, '']);
+    assert.equal(r.found.get(ids[1]), 'name & <' + ids[1] + '> \'s');
     api = youtube(have);
-    r = await askNames(ids, 'k', api.get, 2);
-    assert.deepEqual([api.asked.length, r.found.size, r.stopped], [2, 100, '']);
-    const quota = reply(403, { error: { errors: [{ reason: 'quotaExceeded' }] } });
-    r = await askNames(ids, 'k', youtube(have, [quota]).get);
-    assert.equal(r.stopped, 'quota');
-    assert.ok(r.found.size <= ids.length - 50);
-    r = await askNames(ids, 'k', youtube(have, [reply(400, { error: { errors: [{ reason: 'keyInvalid' }] } })]).get);
-    assert.equal(r.stopped.split(' ').slice(0, 4).join(' '), 'refused: HTTP 400 keyInvalid');
-    const one = ids.slice(0, 50);
-    assert.equal((await askNames(one, 'k', youtube(have, [reply(500, {})]).get)).stopped, '');
-    assert.equal((await askNames(one, 'k', youtube(have, [new Error('reset')]).get)).stopped, '');
-    assert.equal((await askNames(one, 'k', youtube(have, [reply(503, {}), reply(503, {})]).get)).stopped, 'failed: HTTP 503');
-    assert.match((await askNames(one, 'k', youtube(have, [new Error('reset'), new Error('reset')]).get)).stopped, /^failed: reset/);
+    r = await askNames(ids, api.get, 5);
+    assert.deepEqual([api.asked.length, r.found.size, r.stopped], [5, 5, '']);
+    // (429: the four asked at once answered, the first with it; none asked after it, none asked again)
+    api = youtube(have, [429, 500, 500, 500]);
+    r = await askNames(ids, api.get);
+    assert.deepEqual([r.stopped, r.found.size, api.asked.length], ['too many: HTTP 429', 0, 4]);
+    // (a feed that names no channel: no name, a kept one stays)
+    const one = ids.slice(1, 2);
+    assert.equal((await askNames(one, async () => new Response('<feed></feed>', { status: 200 }))).found.get(one[0]), '');
 });
 
-test('YouTube refusing the key: the list written with the names it has, exit 3', async () => {
+test('askNames: a channel whose feed fails is skipped and the rest asked (a server\'s error or no answer asked once more); FAILS_MOST in a row stop it, a refusal or a change named over the rest', async () => {
+    const ids = Array.from({ length: 30 }, (_, i) => 'UC' + String(i).padStart(22, '0'));
+    const have = Object.fromEntries(ids.map((id) => [id, 'n' + id]));
+    // (one channel failing for good: every build would stop at it, its sixtieth never done)
+    for (const bad of [500, 403, 410]) {
+        const api = youtube({ ...have, [ids[0]]: bad });
+        const r = await askNames(ids, api.get);
+        assert.deepEqual([r.stopped, r.found.size, r.found.has(ids[0])], ['', 29, false], `HTTP ${bad}`);
+        assert.equal(api.asked.filter((id) => id === ids[0]).length, bad >= 500 ? 2 : 1);
+    }
+    let r = await askNames(ids.slice(0, 1), youtube(have, [500]).get);
+    assert.deepEqual([r.stopped, r.found.size], ['', 1]);
+    r = await askNames(ids.slice(0, 1), youtube(have, [new Error('reset')]).get);
+    assert.deepEqual([r.stopped, r.found.size], ['', 1]);
+    // (an answer that is not a feed, a page in its place: not "no such channel")
+    const page = () => new Response('<!DOCTYPE html><html><body>Before you continue</body></html>', { status: 200 });
+    r = await askNames(ids.slice(0, 3), youtube(have, [page()]).get);
+    assert.deepEqual([r.stopped, r.found.size, r.found.has(ids[0])], ['', 2, false]);
+    // (YouTube's: FAILS_MOST in a row, a server's error and no answer asked twice each)
+    const many = (f) => Array.from({ length: 16 }, f);
+    assert.equal((await askNames(ids, youtube(have, many(() => 503)).get)).stopped, 'failed: HTTP 503');
+    assert.match((await askNames(ids, youtube(have, many(() => new Error('reset'))).get)).stopped, /^failed: reset/);
+    assert.equal((await askNames(ids, youtube(have, many(() => 403)).get)).stopped, 'refused: HTTP 403');
+    assert.equal((await askNames(ids, youtube(have, many(page)).get)).stopped, 'changed: not a feed');
+    // (a refusal named over a server's errors come first)
+    r = await askNames(ids, youtube(have, [503, 503, 503, 503, 503, 503, ...many(() => 403)]).get);
+    assert.equal(r.stopped, 'refused: HTTP 403');
+    // (answers between failures: not in a row)
+    r = await askNames(ids, youtube(have, [403, 403, 403, 403, feed('a'), 403, 403, 403, 403, feed('b'), 403, 403, 403]).get);
+    assert.equal(r.stopped, '');
+    assert.equal(unescapeXml('a &amp;lt; &quot;b&apos; &#65;&#x42; &#x1F496;'), 'a &lt; "b\' AB 💖');
+    assert.equal(unescapeXml('&#x110000; &#99999999999999999999; &#0; &#xD800;'), '&#x110000; &#99999999999999999999; &#0; &#xD800;');
+});
+
+test('YouTube saying "not there" for most named channels of the day\'s part: none of its "not there" taken, the days left to the next build', async () => {
+    const dir = tmp();
+    const ids = Array.from({ length: 400 }, (_, i) => 'UC' + String(i).padStart(22, '0'));
+    const fresh = ID('n');
+    fs.writeFileSync(path.join(dir, 'aislist_blocklist_channelids.txt'), [...ids, fresh].join('\n') + '\n');
+    fs.copyFileSync(WARN_FILE, path.join(dir, 'aislist_warnlist_channelids.txt'));
+    const kept = namesFile(ids.map((id) => [id, 'n' + id]));
+    const prev = previous({ format: 1, source: 'older', checked: TODAY - 61 });
+    const build = async (channels) => {
+        const out = tmp();
+        const ran = await run(['--from', dir, '--out', out, '--min-block', '1', '--built', String(BUILT), '--names', kept, '--previous', prev],
+            { get: youtube(channels).get });
+        assert.equal(ran.code, 0);
+        return { ...read(out), lines: ran.lines };
+    };
+    let r = await build({});
+    assert.ok(r.lines.some((l) => /"not there" for 400 of 400 named channels: none taken/.test(l)));
+    assert.ok(!r.names.has(fresh), 'the new channel left without a name: asked again');
+    assert.equal(r.json.checked, TODAY - RECHECK, 'no day counted as asked');
+    assert.equal(r.names.get(ids[0]), 'n' + ids[0]);
+    // (a few gone: taken)
+    r = await build(Object.fromEntries(ids.filter((_, i) => i % 50).map((id) => [id, 'n' + id])));
+    assert.ok(!r.lines.some((l) => /none taken/.test(l)));
+    assert.equal(r.names.get(fresh), '');
+    assert.equal(r.json.checked, TODAY);
+});
+
+test('YouTube refusing the feeds (FAILS_MOST in a row): the list written with the names it has, exit 3', async () => {
     const out = tmp();
-    const r = await run(args(out), { key: 'bad', get: youtube({}, [reply(400, { error: { errors: [{ reason: 'keyInvalid' }] } })]).get });
+    // (all ten due: the last day asked long ago)
+    const old = previous({ format: 1, source: 'older', checked: TODAY - 70 });
+    const r = await run(args(out, '--previous', old), { get: youtube({}, Array.from({ length: 10 }, () => 403)).get });
     assert.equal(r.code, 3);
     assert.equal(read(out).json.named, 8);
     assert.ok(r.lines.some((l) => /refused/.test(l)));
@@ -322,15 +389,15 @@ test('unpack(pack(x)) gives x back', () => {
 
 test('a published file of the same lists leaves everything as it is; other lists, or none published, build', async () => {
     const same = tmp();
-    const r = await run(args(same, '--previous', previous({ format: 1, source: SOURCE })), { key: '', get: refuse });
+    const r = await run(args(same, '--previous', previous({ format: 1, source: SOURCE })), { get: refuse });
     assert.equal(r.code, 0);
     assert.deepEqual(r.lines, ['unchanged']);
     assert.deepEqual(fs.readdirSync(same), []);
     const other = tmp();
-    await run(args(other, '--previous', previous({ format: 1, source: 'f'.repeat(25) })), { key: '', get: refuse });
+    await run(args(other, '--previous', previous({ format: 1, source: 'f'.repeat(25) })), { get: refuse });
     assert.deepEqual(fs.readdirSync(other).sort(), ['LICENSE-DATA.md', 'aislist.bin', 'aislist.json', 'names.tsv']);
     const none = tmp();
-    await run(args(none, '--previous', path.join(tmp(), 'aislist.json')), { key: '', get: refuse });
+    await run(args(none, '--previous', path.join(tmp(), 'aislist.json')), { get: refuse });
     assert.ok(fs.existsSync(path.join(none, 'aislist.bin')));
 });
 
@@ -339,32 +406,31 @@ test('nothing written where a list is cut short or half of the one before, names
     const cut = tmp();
     fs.writeFileSync(path.join(cut, 'aislist_blocklist_channelids.txt'), fs.readFileSync(BLOCK_FILE, 'utf8').trimEnd());
     fs.copyFileSync(WARN_FILE, path.join(cut, 'aislist_warnlist_channelids.txt'));
-    await assert.rejects(run(['--from', cut, '--out', out, '--min-block', '1'], { key: '', get: refuse }), /aislist_blocklist_channelids\.txt cut short/);
-    await assert.rejects(run(args(out, '--previous', previous({ format: 1, source: 'older', block: 15 })), { key: '', get: refuse }),
+    await assert.rejects(run(['--from', cut, '--out', out, '--min-block', '1'], { get: refuse }), /aislist_blocklist_channelids\.txt cut short/);
+    await assert.rejects(run(args(out, '--previous', previous({ format: 1, source: 'older', block: 15 })), { get: refuse }),
         /only 7 blocklist channels \(at least 1 wanted, and half of the 15 published before\)/);
-    assert.equal((await run(args(tmp(), '--previous', previous({ format: 1, source: 'older', block: 14 })), { key: '', get: refuse })).code, 0);
+    assert.equal((await run(args(tmp(), '--previous', previous({ format: 1, source: 'older', block: 14 })), { get: refuse })).code, 0);
     // (names.tsv never shrinks: shorter, or gone, it is lost or broken)
     const ten = namesFile([[A, 'a'], [B, 'b'], [C, 'c'], [D, ''], [E, 'e'], [BOTH, 'both'], [I, 'i'], [F, 'f'], [G, 'g'], [H, 'h']]);
-    await assert.rejects(run(args(out, '--names', ten, '--previous', previous({ format: 1, source: 'older', names: 11 })), { key: '', get: refuse }),
+    await assert.rejects(run(args(out, '--names', ten, '--previous', previous({ format: 1, source: 'older', names: 11 })), { get: refuse }),
         /names\.tsv holds 10 names where the list published before had 11/);
-    await assert.rejects(run(args(out, '--previous', previous({ format: 1, source: 'older', names: 11 })), { key: '', get: refuse }), /holds 0 names/);
-    assert.equal((await run(args(tmp(), '--names', ten, '--previous', previous({ format: 1, source: 'older', names: 10 })), { key: '', get: refuse })).code, 0);
+    await assert.rejects(run(args(out, '--previous', previous({ format: 1, source: 'older', names: 11 })), { get: refuse }), /holds 0 names/);
+    assert.equal((await run(args(tmp(), '--names', ten, '--previous', previous({ format: 1, source: 'older', names: 10 })), { get: refuse })).code, 0);
     // No names anywhere: theSiegs' not there, or not asked after they end (2027-01-17)
     const bare = tmp();
     fs.copyFileSync(BLOCK_FILE, path.join(bare, 'aislist_blocklist_channelids.txt'));
     fs.copyFileSync(WARN_FILE, path.join(bare, 'aislist_warnlist_channelids.txt'));
-    await assert.rejects(run(['--from', bare, '--out', out, '--min-block', '1'], { key: '', get: refuse }), /none of the 10 channels has a name/);
-    await assert.rejects(run(['--from', FIXTURES, '--out', out, '--min-block', '1', '--built', '1801000000'], { key: '', get: refuse }),
+    await assert.rejects(run(['--from', bare, '--out', out, '--min-block', '1'], { get: refuse }), /none of the 10 channels has a name/);
+    await assert.rejects(run(['--from', FIXTURES, '--out', out, '--min-block', '1', '--built', '1801000000'], { get: refuse }),
         /none of the 10 channels has a name/);
     assert.equal(fs.existsSync(out), false);
 });
 
 test('too few blocklist channels or a missing input: exit 1, nothing written', () => {
     const out = path.join(tmp(), 'out');
-    const env = { ...process.env, YT_API_KEY: '' };
-    assert.throws(() => execFileSync(process.execPath, [BUILD, '--from', FIXTURES, '--out', out], { stdio: 'pipe', env }),
+    assert.throws(() => execFileSync(process.execPath, [BUILD, '--from', FIXTURES, '--out', out], { stdio: 'pipe' }),
         (e) => e.status === 1 && /blocklist channels/.test(e.stderr));
-    assert.throws(() => execFileSync(process.execPath, [BUILD, '--from', tmp(), '--out', out], { stdio: 'pipe', env }),
+    assert.throws(() => execFileSync(process.execPath, [BUILD, '--from', tmp(), '--out', out], { stdio: 'pipe' }),
         (e) => e.status === 1);
     assert.equal(fs.existsSync(out), false);
 });
